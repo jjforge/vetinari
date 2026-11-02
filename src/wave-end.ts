@@ -8,9 +8,10 @@
 import { isFailedOutcome } from "./child-run.ts";
 import { normalize } from "./issue-id.ts";
 import { notice, type Notice } from "./notice.ts";
-import type { ParkReason } from "./park-reasons.ts";
+import { failureDetailLine } from "./failure-detail.ts";
+import type { FailureCause, ParkReason } from "./park-reasons.ts";
 import type { StrandedImpact } from "./prune.ts";
-import { formatStop, formatWaveDone, stopRecovery, type Stop } from "./report.ts";
+import { formatStop, formatWaveDone, stopRecovery, type Stop, type StopFailedIssue } from "./report.ts";
 
 /** Everything the decision reads: the wave's members and outcomes, its integration result, the
  * on-disk parked records, the operator stop that ended it (if one did), and the dependents a
@@ -26,12 +27,15 @@ export interface WaveEndInput {
   operatorStop?: { signal: string; beforeWave?: boolean };
   /** the later dependents a conflict strands, left unpruned — empty unless the wave holds. */
   stranded: StrandedImpact[];
+  /** each failed member's failure cause and the full `detail` of its latest `failed` event, keyed by
+   * issue id — read off the event log. A failed member missing here reads cause `run`, no detail. */
+  failures: Record<string, { cause: FailureCause; detail?: string }>;
 }
 
 interface WaveEndFacts {
   index: number;
   merged: string[];
-  failed: string[];
+  failed: StopFailedIssue[];
   /** set when the merged base gated red: its gate report. */
   redBase?: { detail: string };
   /** set when an operator stop ended the wave; `inFlight` is every member that did not go green. */
@@ -84,7 +88,9 @@ export function decideWaveEnd(input: WaveEndInput): WaveEnd {
   const facts: WaveEndFacts = {
     index: input.index,
     merged: input.integration.merged,
-    failed: input.tasks.filter((t) => isFailedOutcome(input.outcomes[t])),
+    failed: input.tasks
+      .filter((t) => isFailedOutcome(input.outcomes[t]))
+      .map((taskId) => ({ taskId, ...(input.failures[taskId] ?? { cause: "run" }) })),
     held: [],
     conflicted: [],
     stranded: [],
@@ -181,11 +187,20 @@ const greens = (merged: string[]): string => merged.join(", ") || "none";
 /** The one table from each wave end to what announces it. A new park reason adds a row here. */
 const WAVE_END_ROWS: Record<WaveEndKind, (end: WaveEnd, ctx: WaveEndContext) => WaveEndRow> = {
   "wave-done": (end) => ({ signal: end.merged.join(", ") || "nothing" }),
-  failed: (end, { total, baseBranch }) => ({
-    stop: { kind: "failed", index: end.index, total, failed: end.failed, merged: end.merged },
-    detail: `${end.failed.join(", ")} failed`,
-    signal: `${end.failed.join(", ")} failed — greens (${greens(end.merged)}) kept merged on ${baseBranch}, campaign stopped. The failed branch/worktree are kept.`,
-  }),
+  failed: (end, { total, baseBranch }) => {
+    const ids = end.failed.map((f) => f.taskId).join(", ");
+    return {
+      stop: { kind: "failed", index: end.index, total, failed: end.failed, merged: end.merged },
+      detail: `${ids} failed`,
+      signal: `${ids} failed — greens (${greens(end.merged)}) kept merged on ${baseBranch}, campaign stopped. The failed branch/worktree are kept.`,
+      noticeDetail: end.failed
+        .map((f) => {
+          const line = failureDetailLine(f.detail);
+          return line ? `#${f.taskId} (${f.cause}): ${line}` : `#${f.taskId} (${f.cause})`;
+        })
+        .join("\n"),
+    };
+  },
   "red-base": (end, { total, baseBranch }) => ({
     stop: { kind: "red-base", index: end.index, total, merged: end.merged },
     detail: end.redBase?.detail,

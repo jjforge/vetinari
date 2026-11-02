@@ -1998,6 +1998,47 @@ test("grace window: an answer that lands within parkGraceSeconds re-admits the m
   assert.deepEqual([...(done?.merged ?? [])].sort(), ["101", "102"], "the re-admitted member merged in the same wave");
 });
 
+test("a green whose merge failed on a dirty checkout: the failed notice and stop line name its merge cause, reason and move", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vetinari-merge-failed-"));
+  const cfg = harnessCfg(dir);
+  const host: HostCeiling = { configDir: join(dir, "host"), ceiling: 4, weight: 1 };
+  // Both green (the child run logs its `green`, as the run loop does); 102's merge then fails with no
+  // unmerged paths — integration logs its `failed` with git's output as the detail, as `integrateGreens` does.
+  const deps: CampaignDeps = {
+    ...gitFreeDeps(cfg, async (taskId) => {
+      cfg.log.log("green", { taskId, branch: `agent/${taskId}`, commits: [] });
+      return 0;
+    }),
+    integrate: async (c, greens) => {
+      if (greens.includes("102"))
+        c.log.log("failed", {
+          taskId: "102",
+          detail: "Updating 1a2b..3c4d\nerror: Your local changes to the following files would be overwritten by merge:\n\tf.txt",
+        });
+      return {
+        merged: greens.filter((g) => g !== "102"),
+        alreadyMerged: [],
+        conflicts: [],
+        mergeFailed: greens.filter((g) => g === "102"),
+      };
+    },
+  };
+
+  let ok: unknown;
+  const lines = await captureLines(async () => {
+    ok = await campaign(cfg, [["101", "102"]], host, "harness", {}, deps);
+  });
+
+  assert.equal(ok, "failed");
+  const notice = listOutbox(cfg).find((r) => r.event === "campaign-failed");
+  assert.match(notice?.text ?? "", /#102 \(merge\): error: Your local changes to the following files would be overwritten by merge:/);
+  assert.match(notice?.text ?? "", /#102 \(merge\): Fix the checkout, then `vetinari redrive`\./);
+  assert.ok(
+    lines.some((l) => l.startsWith("✖ campaign failed") && l.includes("#102 (merge)")),
+    `the stop line names the merge cause: ${lines.join("\n")}`,
+  );
+});
+
 test("grace window: a conflict (quarantine) never triggers the wait, even with parkGraceSeconds set", async () => {
   const dir = mkdtempSync(join(tmpdir(), "vetinari-grace-conflict-"));
   const cfg = harnessCfg(dir);

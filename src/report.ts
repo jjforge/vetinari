@@ -12,7 +12,7 @@
  */
 import type { OrchestratorEvent } from "./event-log.ts";
 import type { SlowGates } from "./slow-gates.ts";
-import { PARK_REASON_FACTS, recoverySentence } from "./park-reasons.ts";
+import { FAILURE_CAUSE_FACTS, PARK_REASON_FACTS, recoverySentence, type FailureCause } from "./park-reasons.ts";
 import { isFailedOutcome } from "./child-run.ts";
 
 /** How the terminal renders one issue: `#<id>`, plus the resolved title when the run has one. */
@@ -243,7 +243,7 @@ const keptTail = (merged: string[], index: number, total: number): string => {
  * update the agent CLI, then redrive.
  */
 export type Stop =
-  | { kind: "failed"; index: number; total: number; failed: string[]; merged: string[] }
+  | { kind: "failed"; index: number; total: number; failed: StopFailedIssue[]; merged: string[] }
   | { kind: "issue-parked"; index: number; total: number; parked: string[]; merged: string[] }
   | { kind: "member-stopped"; index: number; total: number; parked: string[]; merged: string[] }
   | { kind: "outdated-agent"; index: number; total: number; parked: string[]; merged: string[] }
@@ -251,6 +251,14 @@ export type Stop =
   | { kind: "conflict"; index: number; total: number; conflicted: string[]; merged: string[] }
   | { kind: "stranded-conflict"; index: number; total: number; stranded: string[]; merged: string[] }
   | { kind: "stopped"; index: number; total: number; merged: string[] };
+
+/** One failed member of a failed stop: its issue id, its failure cause, and the full `detail` of its
+ * latest `failed` event (absent when it logged none). */
+export interface StopFailedIssue {
+  taskId: string;
+  cause: FailureCause;
+  detail?: string;
+}
 
 /** The alternative a stop whose held issue can be dropped offers beside its move. */
 const PRUNE_ALTERNATIVE = " (or `vetinari prune <id>`)";
@@ -268,13 +276,16 @@ const ANSWERABLE_HOLD_MOVE =
  * line and the outbound notice's `Recover:` line both read, so they never drift apart. Each is the
  * reason's campaign-level move (`PARK_REASON_FACTS`) plus only that stop's genuine extras: the prune
  * alternative (failed, a held member, a member stopped, red base, conflict) and `--auto-prune` for a
- * stranded conflict. A failure has no park reason, so its move is its own. Red base names no single
+ * stranded conflict. A failure has no park reason: each failed issue gets its failure cause's move
+ * (`FAILURE_CAUSE_FACTS`), one sentence per issue, joined by a space. Red base names no single
  * issue, so its prune keeps the `<id>` placeholder.
  */
 export function stopRecovery(stop: Stop): string {
   switch (stop.kind) {
     case "failed":
-      return recoverySentence("fix it forward or `vetinari prune <id>`, then `vetinari redrive`", stop.failed[0]);
+      return stop.failed
+        .map(({ taskId, cause }) => `#${taskId} (${cause}): ${recoverySentence(FAILURE_CAUSE_FACTS[cause].move, taskId)}`)
+        .join(" ");
     case "issue-parked":
       return recoverySentence(ANSWERABLE_HOLD_MOVE, stop.parked[0]);
     case "member-stopped":
@@ -300,7 +311,7 @@ export function formatStop(stop: Stop): string {
   let head: string;
   switch (stop.kind) {
     case "failed":
-      head = `✖ campaign failed at ${pos} — ${issues(stop.failed)} failed`;
+      head = `✖ campaign failed at ${pos} — ${stop.failed.map((f) => `#${f.taskId} (${f.cause})`).join(", ")} failed`;
       break;
     case "issue-parked":
       head = `🅿 campaign parked at ${pos} — ${issues(stop.parked)} awaiting a human`;

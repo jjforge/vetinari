@@ -28,7 +28,7 @@ Every status and reason is the orchestrator's own enum value
 | `WaveStatus` | `unstarted`, `running`, `parked`, `completed`, `failed` |
 | `IssueStatus` | `unstarted`, `running`, `parked`, `completed`, `failed` |
 | `Membership` | `member`, `grafted`, `pruned` |
-| `ParkReason` | `question`, `stalled`, `conflict`, `red-base`, `crash`, `stopped`, `outdated-agent` |
+| `ParkReason` | `question`, `stalled`, `conflict`, `red-base`, `crash`, `stopped`, `outdated-agent`, `cleared` |
 
 Held work is one `parked` state at every level, with a `ParkReason` saying why
 ([ADR 0019](adr/0019-held-work-is-one-parked-state-at-every-level.md)).

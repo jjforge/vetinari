@@ -1418,7 +1418,7 @@ test("buildStatus keeps an answered question with no live campaign a question pa
       event("spawn", { ts: "2025-01-01T00:02:00.000Z", taskId: "8", running: 1, left: 0 }),
       event("parked", { ts: "2025-01-01T00:03:00.000Z", taskId: "8", reason: "question" }),
       event("campaign-parked", { ts: "2025-01-01T00:04:00.000Z", index: 0, reason: "question" }),
-      event("answered", { ts: "2025-01-01T00:05:00.000Z", taskId: "8" }),
+      event("answered", { ts: "2025-01-01T00:05:00.000Z", taskId: "8", source: "cli" }),
     ],
     "dead",
   );

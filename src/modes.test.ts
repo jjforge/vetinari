@@ -2439,7 +2439,7 @@ const queueParkedWhileSiblingRuns = async (t: TestContext, cfg: ResolvedConfig, 
   await tick();
   meanwhile();
   release101(0);
-  const settled = await draining.then(
+  const settled: { outcomes?: Record<string, string>; error?: unknown } = await draining.then(
     (outcomes) => ({ outcomes }),
     (error: unknown) => ({ error }),
   );

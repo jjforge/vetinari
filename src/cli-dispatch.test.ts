@@ -240,10 +240,28 @@ test("parseArgs reads status's raw --port and --host, leaving an absent flag out
   assert.deepEqual(parseArgs(["status", "--host"]), { kind: "status", port: undefined, host: "" });
 });
 
+test("parseArgs maps init and migrate to their host kinds, reading --dry-run", () => {
+  assert.deepEqual(parseArgs(["init"]), { kind: "init", dryRun: false });
+  assert.deepEqual(parseArgs(["init", "--dry-run"]), { kind: "init", dryRun: true });
+  assert.deepEqual(parseArgs(["migrate"]), { kind: "migrate", dryRun: false });
+  assert.deepEqual(parseArgs(["migrate", "--dry-run"]), { kind: "migrate", dryRun: true });
+});
+
+test("parseArgs keeps install's raw args, so the handler refuses a bad --dir (it never throws here)", () => {
+  assert.deepEqual(parseArgs(["install"]), { kind: "install", args: [] });
+  assert.deepEqual(parseArgs(["install", "--dir", "/opt/bin", "--force", "--dry-run"]), {
+    kind: "install",
+    args: ["--dir", "/opt/bin", "--force", "--dry-run"],
+  });
+  // `--dir` with no value, or another flag as its value, parses: the refusal is the handler's.
+  assert.deepEqual(parseArgs(["install", "--dir"]), { kind: "install", args: ["--dir"] });
+  assert.deepEqual(parseArgs(["install", "--dir", "--dry-run"]), { kind: "install", args: ["--dir", "--dry-run"] });
+});
+
 // The host commands `src/cli.mts` still routes inline, ahead of `parseArgs` — matched on
 // a command's first word (so `gateway install` is covered by `gateway`). Each ticket that
 // moves one into `dispatchHost` removes its name; the last one deletes the list.
-const STILL_INLINE = ["statusline", "init", "migrate", "install"];
+const STILL_INLINE = ["statusline"];
 
 test("every MODES signature parses to a command — none falls through to the unknown-mode usage", () => {
   for (const { signature } of MODES) {

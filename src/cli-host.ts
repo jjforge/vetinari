@@ -9,10 +9,16 @@
  * `Refusal` that `handleCliError` (`src/refusal.ts`) turns into exit 4.
  */
 import { mkdirSync, watch } from "node:fs";
+import { createInterface } from "node:readline/promises";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Command } from "./cli-dispatch.ts";
 import { applyCollect, describeFragmentNearMisses, formatMilestoneDate, FRAGMENT_DIR } from "./changelog.ts";
-import { loadConfig, resolveConfigPath, type ResolvedConfig } from "./config.ts";
+import { loadConfig, repoForProject, resolveConfigPath, type ResolvedConfig } from "./config.ts";
+import { gh } from "./github.ts";
+import { applyInit, computeInit, describeInit, LOCAL_DIR, offerGithubLabels, scanInit } from "./init.ts";
+import { tgSend } from "./telegram.ts";
+import { runTgConnect } from "./tg-connect.ts";
 import { renderUsage } from "./help.ts";
 import { hostLogTarget, readHostLog, readHostLogLines, renderHostEvent } from "./log.ts";
 import { applyTidy, computeTidy, describeRegistryDedup, describeTidy, scanTidy, tidyIsEmpty, type TidyTarget } from "./merge.ts";
@@ -21,12 +27,29 @@ import { computeRegistryDedup, gatewayConfigDir, listProjects, removePointer } f
 import { listDockerBridgeSubnets } from "./docker-peers.ts";
 import { gateway } from "./gateway.ts";
 import { defaultGatewayServiceIO, gatewayServiceUnsupported, runGatewayService } from "./gateway-service.ts";
-import { resolvedGatewayUnit, systemdUnitPath, writeGatewayUnit } from "./migrate.ts";
+import {
+  applyLayoutMigration,
+  computeLayoutMigration,
+  describeMigration,
+  resolvedGatewayUnit,
+  scanLayout,
+  systemdUnitPath,
+  writeGatewayUnit,
+} from "./migrate.ts";
 import { serveAllStatus } from "./status.ts";
+import {
+  applyPathInstall,
+  describePathInstall,
+  parsePathInstallArgs,
+  planPathInstall,
+  readExistingWrapper,
+  resolvedWrapper,
+} from "./path-install.ts";
 
 /** The `Command` kinds `dispatchHost` owns; every other kind is a project command for `dispatch`. */
 export type HostCommand =
-  Extract<Command, { kind: "changelog" | "registry" | "host" | "tidy" | "gateway" | "status" | "help" }> | { kind: "usage"; missing: true };
+  | Extract<Command, { kind: "changelog" | "registry" | "host" | "tidy" | "gateway" | "status" | "init" | "migrate" | "install" | "help" }>
+  | { kind: "usage"; missing: true };
 
 /** Does `cmd` run before the config load, through `dispatchHost`? */
 export function isHostCommand(cmd: Command): cmd is HostCommand {
@@ -37,6 +60,9 @@ export function isHostCommand(cmd: Command): cmd is HostCommand {
     case "tidy":
     case "gateway":
     case "status":
+    case "init":
+    case "migrate":
+    case "install":
     case "help":
       return true;
     case "usage":
@@ -89,6 +115,40 @@ export interface HostDeps {
   listDockerBridgeSubnets: () => Promise<string[]>;
   /** Park a server that must stay up: never resolves for real; a test's resolves. */
   waitForever: () => Promise<void>;
+  scanLayout: typeof scanLayout;
+  applyLayoutMigration: typeof applyLayoutMigration;
+  /** The operator's home directory — `install`'s default `--dir` sits under it. */
+  homedir: () => string;
+  /** The wrapper script `install` writes, resolved from how this CLI was launched. */
+  resolvedWrapper: () => string;
+  readExistingWrapper: typeof readExistingWrapper;
+  applyPathInstall: typeof applyPathInstall;
+  /** Whether stdin is a terminal — gates `init`'s label prompt and its Telegram offer. */
+  isTTY: boolean;
+  /** A one-shot terminal prompt (`ask`). */
+  ask: (question: string) => Promise<string>;
+  scanInit: typeof scanInit;
+  applyInit: typeof applyInit;
+  repoForProject: typeof repoForProject;
+  offerGithubLabels: typeof offerGithubLabels;
+  gh: typeof gh;
+  runTgConnect: typeof runTgConnect;
+  tgSend: typeof tgSend;
+}
+
+/**
+ * A one-shot readline prompt — the injected `ask` seam the bot-connection collector
+ * (`tg-connect`, and `init`'s offer) reads its token/chat/replace answers through, so
+ * that logic stays testable without a terminal. Opens and closes readline per question,
+ * matching `askUnderspecified`'s shape.
+ */
+export async function ask(question: string): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return await rl.question(question);
+  } finally {
+    rl.close();
+  }
 }
 
 /** The real effects `src/cli.mts` runs a host command with. */
@@ -133,6 +193,21 @@ export function defaultHostDeps(): HostDeps {
     serveAllStatus,
     listDockerBridgeSubnets: () => listDockerBridgeSubnets(),
     waitForever: () => new Promise<never>(() => {}),
+    scanLayout,
+    applyLayoutMigration,
+    homedir,
+    resolvedWrapper: () => resolvedWrapper(),
+    readExistingWrapper,
+    applyPathInstall,
+    isTTY: Boolean(process.stdin.isTTY),
+    ask,
+    scanInit,
+    applyInit,
+    repoForProject,
+    offerGithubLabels,
+    gh,
+    runTgConnect,
+    tgSend,
   };
 }
 
@@ -151,6 +226,12 @@ export async function dispatchHost(cmd: HostCommand, deps: HostDeps): Promise<vo
       return gatewayCommand(cmd, deps);
     case "status":
       return statusCommand(cmd, deps);
+    case "init":
+      return init(cmd, deps);
+    case "migrate":
+      return migrate(cmd, deps);
+    case "install":
+      return install(cmd, deps);
     case "help":
       // Help is not a refusal (ADR: CLI exit codes): usage on stdout, no exit code set.
       deps.log(renderUsage());
@@ -407,4 +488,103 @@ async function statusCommand(cmd: Extract<Command, { kind: "status" }>, deps: Ho
   // serveAllStatus resolves once it is listening; the server must then stay up, so park
   // here instead of returning (the CLI exits once this resolves, killing the server).
   await deps.waitForever();
+}
+
+/**
+ * `init` scaffolds a project's layout onto cwd. It runs before the config load, since a
+ * greenfield project has no config yet (init is what lays the config down).
+ */
+async function init(cmd: Extract<Command, { kind: "init" }>, deps: HostDeps): Promise<void> {
+  const dir = deps.cwd();
+  const plan = computeInit(deps.scanInit(dir));
+  deps.log(describeInit(plan));
+  // The githubTracker() config relies on GitHub labels a fresh repo lacks: on a terminal,
+  // offer to create the missing ones; off one (or with --dry-run) just print the commands,
+  // making no gh call. Run after the scaffold is laid down; --dry-run lays nothing down.
+  const labelStep = () =>
+    deps.offerGithubLabels(plan, deps.repoForProject(dir), {
+      isTTY: deps.isTTY,
+      dryRun: cmd.dryRun,
+      ask: deps.ask,
+      run: deps.gh,
+      log: deps.log,
+    });
+  if (cmd.dryRun) {
+    await labelStep();
+    deps.log("\n(dry run — nothing was written)");
+    return;
+  }
+  const result = deps.applyInit(dir, plan);
+  const did: string[] = [];
+  if (result.created.length) did.push(`created ${result.created.length} file(s)`);
+  if (result.dirsCreated.length) did.push(`created ${result.dirsCreated.length} dir(s)`);
+  if (result.gitignoreUpdated) did.push("updated .gitignore");
+  if (did.length) deps.log(`\nDone: ${did.join(", ")}.`);
+  await labelStep();
+
+  // On a terminal, offer to wire this project's Telegram bot connection right after the
+  // scaffold (only when the committed scaffold was actually laid down — a re-run on an
+  // existing config that filled in stray pieces, even a new tsconfig, skips it). Declining
+  // is not an error: the printed next step above still points at `tg-connect`. A
+  // non-interactive init never reaches this — it prompts and sends nothing, by design
+  // (ADR 0002; init requires no network today).
+  if (deps.isTTY && !plan.refused) {
+    const answer = (await deps.ask("\nWire this project's Telegram bot connection now? [y/N] ")).trim().toLowerCase();
+    if (answer === "y" || answer === "yes") {
+      await deps.runTgConnect(
+        resolve(dir, LOCAL_DIR),
+        { noVerify: false, force: false },
+        { isTTY: true, ask: deps.ask, send: deps.tgSend, log: deps.log },
+      );
+    }
+  }
+}
+
+/**
+ * `migrate` moves cwd's files from a deprecated layout onto `vetinari/` +
+ * `.vetinari.local/`. It runs before the config load because a not-yet-migrated
+ * project's config lives in a deprecated location (or is what it is about to move).
+ */
+function migrate(cmd: Extract<Command, { kind: "migrate" }>, deps: HostDeps): void {
+  const dir = deps.cwd();
+  const plan = computeLayoutMigration(deps.scanLayout(dir));
+  deps.log(describeMigration(plan));
+  // Conflicts refuse the migration: its plan is printed above (conflicts included), then
+  // exit 4 (refused). The plan stays on stdout — the operator asked for it.
+  if (plan.conflicts.length) {
+    deps.setExitCode(4);
+    return;
+  }
+  if (cmd.dryRun) {
+    deps.log("\n(dry run — nothing was changed)");
+    return;
+  }
+  const result = deps.applyLayoutMigration(dir, plan);
+  const did: string[] = [];
+  if (result.moved.length) did.push(`moved ${result.moved.length} path(s)`);
+  if (result.gitignoreUpdated) did.push("updated .gitignore");
+  if (did.length) deps.log(`\nMigrated: ${did.join(", ")}.`);
+}
+
+/**
+ * `install` puts this CLI on PATH for every project on the host: a `vetinari` wrapper
+ * script in --dir (default ~/.local/bin) execing PATH's node with this checkout's tsx
+ * loader + cli — gateway install's launch resolution, minus the pinned node. Host-level,
+ * so it works in any directory.
+ */
+function install(cmd: Extract<Command, { kind: "install" }>, deps: HostDeps): void {
+  const args = parsePathInstallArgs(cmd.args, deps.homedir());
+  if ("refusal" in args) throw new Refusal(args.refusal);
+  const { dir, force, dryRun } = args;
+  const plan = planPathInstall({
+    dir,
+    content: deps.resolvedWrapper(),
+    existing: deps.readExistingWrapper(dir),
+    force,
+    env: { PATH: deps.env.PATH, SHELL: deps.env.SHELL },
+  });
+  // A foreign file refuses even on a dry run, as migrate's conflicts do.
+  if (plan.refusal) throw new Refusal(plan.refusal);
+  if (!dryRun) deps.applyPathInstall(plan);
+  deps.log(describePathInstall(plan, { dryRun }));
 }

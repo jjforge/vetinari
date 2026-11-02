@@ -146,6 +146,11 @@ export type Command =
   // that is not `install` or a service verb (or none) is the foreground daemon run.
   | { kind: "gateway"; sub: "install" | GatewayServiceVerb | "daemon"; dryRun: boolean; args: string[] }
   | { kind: "status"; port?: string; host?: string }
+  | { kind: "init"; dryRun: boolean }
+  | { kind: "migrate"; dryRun: boolean }
+  // `args` keeps install's raw argv tail: the handler parses it (`parsePathInstallArgs`
+  // needs the injected home directory) and refuses a bad `--dir`.
+  | { kind: "install"; args: string[] }
   | { kind: "help" }
   // `missing` marks a bare `vetinari` (no mode), which `dispatchHost` refuses before the
   // config load; an unknown mode carries no marker and reaches `dispatch` after it.
@@ -206,6 +211,12 @@ export function parseArgs(argv: string[]): Command {
       };
     case "status":
       return { kind: "status", port: rawHostFlag(rest, "--port"), host: rawHostFlag(rest, "--host") };
+    case "init":
+      return { kind: "init", dryRun: rest.includes("--dry-run") };
+    case "migrate":
+      return { kind: "migrate", dryRun: rest.includes("--dry-run") };
+    case "install":
+      return { kind: "install", args: rest };
     case "build":
       return { kind: "build", baseline: !rest.includes("--no-baseline") };
     case "baseline":

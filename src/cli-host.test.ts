@@ -50,6 +50,21 @@ function makeHostDeps(overrides: Partial<HostDeps> = {}) {
     serveAllStatus: () => Promise.reject(new Error("no status server in this fake")),
     listDockerBridgeSubnets: () => Promise.resolve([]),
     waitForever: () => Promise.resolve(),
+    scanLayout: () => ({}),
+    applyLayoutMigration: () => assert.fail("no layout migration in this fake"),
+    homedir: () => "/home/fake",
+    resolvedWrapper: () => "#!/bin/sh\nfake",
+    readExistingWrapper: () => undefined,
+    applyPathInstall: () => assert.fail("no PATH install in this fake"),
+    isTTY: false,
+    ask: () => Promise.reject(new Error("no terminal in this fake")),
+    scanInit: () => assert.fail("no init scan in this fake"),
+    applyInit: () => assert.fail("no init apply in this fake"),
+    repoForProject: () => undefined,
+    offerGithubLabels: () => Promise.resolve(),
+    gh: () => Promise.reject(new Error("no gh in this fake")),
+    runTgConnect: () => Promise.reject(new Error("no bot connection in this fake")),
+    tgSend: () => Promise.reject(new Error("no Telegram in this fake")),
     ...overrides,
   };
   return { deps, logged, errored, exitCodes, collectCalls };
@@ -321,6 +336,9 @@ test("help, a missing mode and the moved host commands run before the config loa
     ["gateway", "install"],
     ["gateway", "status"],
     ["status"],
+    ["init"],
+    ["migrate", "--dry-run"],
+    ["install", "--dir"],
   ]) {
     assert.equal(isHostCommand(parseArgs(argv)), true, argv.join(" "));
   }
@@ -632,4 +650,228 @@ test("status with --host given no value rejects with the Refusal and serves noth
       JSON.stringify(args),
     );
   }
+});
+
+// migrate: a legacy `.sandcastle/config.mts` whose move lands in `vetinari/`, on a
+// .gitignore that already ignores both dirs — so the plan is one move.
+const legacyLayout = { legacyConfig: ".sandcastle/config.mts", oldState: ["config.mts"], gitignore: ".vetinari.local/\n.sandcastle/\n" };
+const migratePlanText = "Moves (1):\n  .sandcastle/config.mts → vetinari/config.mts";
+
+test("migrate --dry-run prints cwd's plan and changes nothing", async () => {
+  const scanned: string[] = [];
+  const { deps, logged, exitCodes } = makeHostDeps({
+    scanLayout: (dir) => (scanned.push(dir), legacyLayout),
+    applyLayoutMigration: () => assert.fail("a dry run applies nothing"),
+  });
+  await dispatchHost({ kind: "migrate", dryRun: true }, deps);
+  assert.deepEqual(scanned, ["/repo"]);
+  assert.deepEqual(logged, [migratePlanText, "\n(dry run — nothing was changed)"]);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("migrate applies cwd's plan and says what it did", async () => {
+  const applied: Array<[string, unknown]> = [];
+  const { deps, logged, exitCodes } = makeHostDeps({
+    scanLayout: () => legacyLayout,
+    applyLayoutMigration: (dir, plan) => {
+      applied.push([dir, plan]);
+      return { moved: plan.moves, gitignoreUpdated: true };
+    },
+  });
+  await dispatchHost({ kind: "migrate", dryRun: false }, deps);
+  assert.deepEqual(applied, [
+    ["/repo", { moves: [{ from: ".sandcastle/config.mts", to: "vetinari/config.mts" }], gitignore: undefined, conflicts: [] }],
+  ]);
+  assert.deepEqual(logged, [migratePlanText, "\nMigrated: moved 1 path(s), updated .gitignore."]);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("migrate with a conflicting destination prints the refused plan, applies nothing and exits 4", async () => {
+  const { deps, logged, exitCodes } = makeHostDeps({
+    scanLayout: () => ({ ...legacyLayout, existing: ["vetinari/config.mts"] }),
+    applyLayoutMigration: () => assert.fail("a conflict applies nothing"),
+  });
+  await dispatchHost({ kind: "migrate", dryRun: false }, deps);
+  assert.deepEqual(logged, [
+    "migrate REFUSED — 1 destination(s) already exist:\n  ✗ vetinari/config.mts\nMove or remove them, then re-run. Nothing will be changed until they are gone.",
+  ]);
+  assert.deepEqual(exitCodes, [4]);
+});
+
+// install: the wrapper goes in `<home>/.local/bin` unless --dir names another directory.
+const installWith = (overrides: Partial<HostDeps> = {}) => {
+  const installed: unknown[] = [];
+  const h = makeHostDeps({
+    homedir: () => "/home/op",
+    env: { PATH: "/usr/bin:/opt/bin", SHELL: "/bin/bash" },
+    resolvedWrapper: () => "#!/bin/sh\nexec fake-vetinari",
+    readExistingWrapper: () => undefined,
+    applyPathInstall: (plan) => void installed.push(plan),
+    ...overrides,
+  });
+  return { ...h, installed };
+};
+
+test("install writes the wrapper into ~/.local/bin and, off PATH, prints the profile line that puts it on", async () => {
+  const read: string[] = [];
+  const { deps, logged, exitCodes, installed } = installWith({ readExistingWrapper: (dir) => (read.push(dir), undefined) });
+  await dispatchHost({ kind: "install", args: [] }, deps);
+  assert.deepEqual(read, ["/home/op/.local/bin"]);
+  assert.deepEqual(installed, [
+    {
+      target: "/home/op/.local/bin/vetinari",
+      content: "#!/bin/sh\nexec fake-vetinari",
+      action: "write",
+      onPath: false,
+      profileLine: 'export PATH="/home/op/.local/bin:$PATH"',
+    },
+  ]);
+  assert.deepEqual(logged, [
+    "vetinari install → /home/op/.local/bin/vetinari\n\n#!/bin/sh\nexec fake-vetinari\n" +
+      "Wrote /home/op/.local/bin/vetinari. Re-run `vetinari install` after moving this checkout — a node upgrade needs no rerun, since the wrapper takes node from PATH.\n\n" +
+      '/home/op/.local/bin is not on your PATH — add this line to your shell profile:\n  export PATH="/home/op/.local/bin:$PATH"',
+  ]);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("install --dir --dry-run plans the wrapper in that directory and writes nothing", async () => {
+  const { deps, logged, exitCodes, installed } = installWith();
+  await dispatchHost({ kind: "install", args: ["--dir", "/opt/bin", "--dry-run"] }, deps);
+  assert.deepEqual(installed, []);
+  assert.deepEqual(logged, ["vetinari install → /opt/bin/vetinari\n\n#!/bin/sh\nexec fake-vetinari\n(dry run — nothing was written)"]);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("install with --dir given no directory rejects with the Refusal and writes nothing", async () => {
+  for (const args of [["--dir"], ["--dir", "--dry-run"]]) {
+    const { deps, logged, installed } = installWith();
+    await assert.rejects(
+      dispatchHost({ kind: "install", args }, deps),
+      (err: unknown) => err instanceof Refusal && err.message === "install --dir needs a directory, e.g. --dir ~/bin",
+      JSON.stringify(args),
+    );
+    assert.deepEqual(installed, []);
+    assert.deepEqual(logged, []);
+  }
+});
+
+test("install over a file it did not write rejects with the Refusal, even on a dry run, and writes nothing", async () => {
+  for (const args of [[], ["--dry-run"]]) {
+    const { deps, logged, installed } = installWith({ readExistingWrapper: () => "#!/bin/sh\necho someone else's\n" });
+    await assert.rejects(
+      dispatchHost({ kind: "install", args }, deps),
+      (err: unknown) =>
+        err instanceof Refusal &&
+        err.message ===
+          "/home/op/.local/bin/vetinari already exists and was not written by `vetinari install` — refusing to replace it. Re-run with --force to overwrite it.",
+      JSON.stringify(args),
+    );
+    assert.deepEqual(installed, []);
+    assert.deepEqual(logged, []);
+  }
+});
+
+// init: a greenfield, non-GitHub cwd — the whole scaffold is planned (not refused), so a
+// terminal run reaches the Telegram offer.
+const greenfield = {
+  hasConfig: false,
+  hasTsconfig: false,
+  hasLocalDir: false,
+  githubOrigin: false,
+  configTemplate: "config",
+  githubConfigTemplate: "github config",
+  dockerfileTemplate: "dockerfile",
+  tsconfigTemplate: "tsconfig",
+};
+const TG_OFFER = "\nWire this project's Telegram bot connection now? [y/N] ";
+
+const initWith = (overrides: Partial<HostDeps> = {}) => {
+  const labelSteps: Array<{ repo: string | undefined; isTTY: boolean; dryRun: boolean }> = [];
+  const applied: string[] = [];
+  const asked: string[] = [];
+  const connects: unknown[][] = [];
+  const h = makeHostDeps({
+    scanInit: () => greenfield,
+    applyInit: (dir) => {
+      applied.push(dir);
+      return {
+        created: ["vetinari/config.mts", "vetinari/Dockerfile", "vetinari/tsconfig.json"],
+        dirsCreated: [".vetinari.local"],
+        gitignoreUpdated: true,
+      };
+    },
+    repoForProject: () => "acme/widgets",
+    offerGithubLabels: (_plan, repo, step) => {
+      labelSteps.push({ repo, isTTY: step.isTTY, dryRun: step.dryRun });
+      step.log("<label step>");
+      return Promise.resolve();
+    },
+    ask: (q) => (asked.push(q), Promise.resolve("")),
+    runTgConnect: (...args) => (connects.push(args), Promise.resolve({ ok: true, written: true })),
+    ...overrides,
+  });
+  return { ...h, labelSteps, applied, asked, connects };
+};
+
+test("init --dry-run prints cwd's plan and the label commands, and writes nothing", async () => {
+  const { deps, logged, exitCodes, labelSteps, applied, asked } = initWith({ isTTY: true });
+  await dispatchHost({ kind: "init", dryRun: true }, deps);
+  assert.equal(logged.length, 3);
+  assert.match(
+    logged[0],
+    /^Scaffolding this project onto the vetinari\/ \+ \.vetinari\.local\/ layout:\n {2}\+ vetinari\/config\.mts — the skeleton with TODO stubs/,
+  );
+  assert.deepEqual(logged.slice(1), ["<label step>", "\n(dry run — nothing was written)"]);
+  assert.deepEqual(labelSteps, [{ repo: "acme/widgets", isTTY: true, dryRun: true }]);
+  assert.deepEqual(applied, []);
+  assert.deepEqual(asked, []);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("init off a terminal lays the scaffold onto cwd, says what it did and offers no bot connection", async () => {
+  const repoRoots: string[] = [];
+  const { deps, logged, exitCodes, labelSteps, applied, asked } = initWith({
+    isTTY: false,
+    repoForProject: (root) => (repoRoots.push(root), undefined),
+  });
+  await dispatchHost({ kind: "init", dryRun: false }, deps);
+  assert.deepEqual(applied, ["/repo"]);
+  assert.deepEqual(repoRoots, ["/repo"]);
+  assert.deepEqual(logged.slice(1), ["\nDone: created 3 file(s), created 1 dir(s), updated .gitignore.", "<label step>"]);
+  assert.deepEqual(labelSteps, [{ repo: undefined, isTTY: false, dryRun: false }]);
+  assert.deepEqual(asked, []);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("init on a terminal wires the Telegram bot connection into .vetinari.local when the offer is accepted", async () => {
+  const sent: unknown[] = [];
+  const { deps, logged, exitCodes, asked, connects } = initWith({
+    isTTY: true,
+    ask: (q) => (asked.push(q), Promise.resolve(" Yes ")),
+    tgSend: (...args) => (sent.push(args), Promise.resolve(1)),
+  });
+  await dispatchHost({ kind: "init", dryRun: false }, deps);
+  assert.deepEqual(asked, [TG_OFFER]);
+  assert.equal(connects.length, 1);
+  const [base, opts, io] = connects[0] as [string, unknown, Parameters<HostDeps["runTgConnect"]>[2]];
+  assert.equal(base, "/repo/.vetinari.local");
+  assert.deepEqual(opts, { noVerify: false, force: false });
+  assert.equal(io.isTTY, true);
+  // The collector prompts, sends and prints through the same injected effects.
+  await io.ask("token? ");
+  await io.send({ token: "t", chat: "c" }, "hi");
+  io.log("connected");
+  assert.deepEqual(asked, [TG_OFFER, "token? "]);
+  assert.deepEqual(sent, [[{ token: "t", chat: "c" }, "hi"]]);
+  assert.equal(logged.at(-1), "connected");
+  assert.deepEqual(exitCodes, []);
+});
+
+test("init on a terminal leaves the bot connection alone when the offer is declined", async () => {
+  const { deps, logged, exitCodes, asked, connects } = initWith({ isTTY: true, ask: (q) => (asked.push(q), Promise.resolve("n")) });
+  await dispatchHost({ kind: "init", dryRun: false }, deps);
+  assert.deepEqual(asked, [TG_OFFER]);
+  assert.deepEqual(connects, []);
+  assert.deepEqual(logged.slice(1), ["\nDone: created 3 file(s), created 1 dir(s), updated .gitignore.", "<label step>"]);
+  assert.deepEqual(exitCodes, []);
 });

@@ -83,15 +83,17 @@ export const parkReasonFromEvent = (reason: string | undefined): ParkReason =>
  * would otherwise read `parked` — it lands at the `parked` rank, still below `failed` (#288).
  * `opts.stopped` is the other: an operator stop parked the campaign before this wave started
  * (`campaign-parked{stopped}`), so its members are still unstarted — same rank as `redBase`.
+ * `opts.cleared` and `opts.crashed` hold the next unrun wave the same way: a stopped campaign whose
+ * hold a prune removed, and a dead run that died between waves or before its first.
  */
 export function waveState(
   issues: readonly { status: DisplayStatus; membership?: Membership }[],
-  opts: { redBase?: boolean; stopped?: boolean } = {},
+  opts: { redBase?: boolean; stopped?: boolean; cleared?: boolean; crashed?: boolean } = {},
 ): WaveStatus {
   const live = issues.filter((i) => i.membership !== "pruned");
   if (!live.length) return "unstarted";
   if (live.some((i) => i.status === "failed")) return "failed";
-  if (opts.redBase || opts.stopped || live.some((i) => i.status === "parked")) return "parked";
+  if (opts.redBase || opts.stopped || opts.cleared || opts.crashed || live.some((i) => i.status === "parked")) return "parked";
   if (live.some((i) => i.status === "running")) return "running";
   if (live.every((i) => i.status === "completed")) return "completed";
   return "unstarted";
@@ -209,6 +211,14 @@ export interface ReducedCampaign {
    * `parked{stopped}` even while every member is still unstarted, and the next `wave-start` (the
    * redrive picking the wave back up) clears it. */
   stopped: Set<string>;
+  /** the members of the next unrun wave of a stopped campaign whose hold a prune removed — the wave
+   * folds to `parked{cleared}`, so the campaign reads held rather than idle until a redrive's
+   * `wave-start`. Empty when the prune left nothing unrun (the campaign is then `completed`). */
+  cleared: Set<string>;
+  /** the members of the next unrun wave of a dead run that died between waves, or after its
+   * `campaign-start` and before its first `wave-start`, with no stop marker since — the wave folds
+   * to `parked{crash}`. Only under `opts.alive === false`; its members themselves stay unstarted. */
+  crashed: Set<string>;
   /** events the fold refused to apply because they contradicted a terminal `completed` (merged)
    * state (design §2.2): a stale second process logging a `parked`/`failed`/`spawn` for an issue
    * already merged. Recorded here — the reducer's log of what it ignored — never folded, so a
@@ -658,6 +668,30 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
     }
   }
 
+  // Wave-level holds on the next unrun wave (design §2.3), so no unfinished campaign reads idle. The
+  // next unrun wave is the first the current plan has not started; there is none once all have.
+  const nextUnrun = waves[startedCount()];
+  const latestWaveStart = relevant.findLastIndex((e) => e.event === "wave-start");
+  let cleared = new Set<string>();
+  let crashed = new Set<string>();
+  if (nextUnrun) {
+    // `crash`: a dead run that died between waves (its latest wave event a `wave-done`) or after
+    // `campaign-start` and before its first `wave-start`, with no stop marker since. One that died
+    // mid-wave is the member crash-fold above, and marks no further wave.
+    const latestWaveDone = relevant.findLastIndex((e) => e.event === "wave-done");
+    const betweenWaves = latestWaveDone > latestWaveStart ? latestWaveDone : latestWaveStart < 0 && latestCampaignIndex >= 0 ? 0 : -1;
+    const latestStop = relevant.findLastIndex((e) => stopMarkers.has(e.event));
+    if (opts.alive === false && betweenWaves >= 0 && latestStop < betweenWaves) crashed = new Set(nextUnrun);
+    // `cleared`: a stopped campaign (a stop marker since its latest `wave-start`) whose hold a prune
+    // removed — no wave still folds `parked` or `failed` — and that has waves left to run.
+    const latestStopHold = relevant.findLastIndex((e) => e.event === "campaign-parked" || e.event === "campaign-failed");
+    const held = (id: string) => {
+      const record = records.get(id);
+      return record?.outcome === "parked" || record?.outcome === "failed" || record?.conflictParked || redBase.has(id) || stopped.has(id);
+    };
+    if (latestStopHold > latestWaveStart && !waves.flat().some(held)) cleared = new Set(nextUnrun);
+  }
+
   // A redrive's re-log of an already-merged green made no merge, so only a real `merged` counts.
   const lastBaseGate = relevant.findLastIndex((e) => e.event === "base-gate");
   const ungatedMerge = relevant.slice(lastBaseGate + 1).some((e) => e.event === "merged" && !e.alreadyMerged);
@@ -675,6 +709,8 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
     startedWaves: startedCount(),
     redBase,
     stopped,
+    cleared,
+    crashed,
     anomalies,
     ungatedMerge,
   };
@@ -753,7 +789,11 @@ export function campaignSettled(events: OrchestratorEvent[]): boolean {
   const waveStates = reduced.waves.map((wave) =>
     waveState(
       wave.map((id) => ({ status: issueLifecycle(reduced, id).state })),
-      { redBase: wave.some((id) => reduced.redBase.has(id)), stopped: wave.some((id) => reduced.stopped.has(id)) },
+      {
+        redBase: wave.some((id) => reduced.redBase.has(id)),
+        stopped: wave.some((id) => reduced.stopped.has(id)),
+        cleared: wave.some((id) => reduced.cleared.has(id)),
+      },
     ),
   );
   return campaignState(waveStates) === "completed";

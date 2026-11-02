@@ -26,6 +26,7 @@ import { event, type OrchestratorEvent } from "./event-log.ts";
 import type { ProjectPointer } from "./registry.ts";
 import { hostLogTarget, memoryLogger } from "./log.ts";
 import { withEnv } from "./test-support.ts";
+import { cardState } from "./dashboard-landing.ts";
 
 const cfgFor = (dir: string): ResolvedConfig =>
   ({
@@ -1300,4 +1301,131 @@ test("reconstructIssueDetail reads an in-plan parked record parked with its reas
   const sheet = reconstructIssueDetail(events, "101", { liveness: "live", parked: listParked(cfg) });
   assert.deepEqual([sheet.status, sheet.reason], ["parked", "stalled"]);
   assert.deepEqual([sheet.status, sheet.reason], [chip.status, chip.reason]);
+});
+
+/** Build the status a log reads as, under a liveness mode, off a fresh project directory. */
+function statusOfLog(events: unknown[], liveness?: "live" | "dead" | "unknown"): CampaignStatus {
+  const dir = mkdtempSync(join(tmpdir(), "vetinari-status-held-"));
+  mkdirSync(join(dir, "logs"), { recursive: true });
+  mkdirSync(join(dir, "parked"), { recursive: true });
+  writeJsonl(join(dir, "logs", "orchestrator.jsonl"), events);
+  try {
+    return buildStatus(cfgFor(dir), liveness ? { liveness } : {});
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const waveHolds = (status: CampaignStatus) => status.waves.map((w) => [w.status, w.reason]);
+
+test("buildStatus folds a dead campaign that died between waves to parked{crash} on its next wave, not idle", () => {
+  const events = [
+    event("campaign-start", { ts: "2025-01-01T00:00:00.000Z", waves: [["611"], ["701"], ["702"]], slots: 1 }),
+    event("wave-start", { ts: "2025-01-01T00:01:00.000Z", index: 0, tasks: ["611"] }),
+    event("green", { ts: "2025-01-01T00:02:00.000Z", taskId: "611", branch: "agent/611", commits: [] }),
+    event("merged", { ts: "2025-01-01T00:03:00.000Z", taskId: "611", branch: "agent/611" }),
+    event("wave-done", { ts: "2025-01-01T00:03:30.000Z", index: 0, merged: ["611"] }),
+  ];
+  const dead = statusOfLog(events, "dead");
+  assert.deepEqual(waveHolds(dead), [
+    ["completed", undefined],
+    ["parked", "crash"],
+    ["unstarted", undefined],
+  ]);
+  assert.equal(cardState(dead), "parked");
+  // The held wave's members are not crashed themselves: they never started.
+  assert.equal(dead.waves[1].issues[0].status, "unstarted");
+
+  for (const liveness of ["live", "unknown"] as const) {
+    const status = statusOfLog(events, liveness);
+    assert.deepEqual(waveHolds(status)[1], ["unstarted", undefined]);
+    assert.equal(cardState(status), "idle");
+  }
+});
+
+test("buildStatus folds a dead campaign that died before its first wave to parked{crash} on wave 0; an operator stop there stays stopped", () => {
+  const start = event("campaign-start", { ts: "2025-01-01T00:00:00.000Z", waves: [["611"], ["701"]], slots: 1 });
+  const died = statusOfLog([start], "dead");
+  assert.deepEqual(waveHolds(died), [
+    ["parked", "crash"],
+    ["unstarted", undefined],
+  ]);
+  assert.equal(cardState(died), "parked");
+
+  const stoppedFirst = statusOfLog(
+    [start, event("campaign-parked", { ts: "2025-01-01T00:01:00.000Z", index: 0, reason: "stopped", detail: "stopped by an operator" })],
+    "dead",
+  );
+  assert.deepEqual(waveHolds(stoppedFirst)[0], ["parked", "stopped"]);
+});
+
+test("buildStatus leaves a campaign that died mid-wave as today: its in-flight member crashes and no later wave is held", () => {
+  const status = statusOfLog(
+    [
+      event("campaign-start", { ts: "2025-01-01T00:00:00.000Z", waves: [["611"], ["701"], ["702"]], slots: 1 }),
+      event("wave-start", { ts: "2025-01-01T00:01:00.000Z", index: 0, tasks: ["611"] }),
+      event("merged", { ts: "2025-01-01T00:02:00.000Z", taskId: "611", branch: "agent/611" }),
+      event("wave-done", { ts: "2025-01-01T00:03:00.000Z", index: 0, merged: ["611"] }),
+      event("wave-start", { ts: "2025-01-01T00:04:00.000Z", index: 1, tasks: ["701"] }),
+      event("spawn", { ts: "2025-01-01T00:05:00.000Z", taskId: "701", running: 1, left: 0 }),
+    ],
+    "dead",
+  );
+  assert.deepEqual(status.waves[1].issues[0].status, "parked");
+  assert.deepEqual(status.waves[1].issues[0].reason, "crash");
+  assert.deepEqual(waveHolds(status), [
+    ["completed", undefined],
+    ["parked", undefined],
+    ["unstarted", undefined],
+  ]);
+});
+
+/** Wave 0 `[A, B]`: A merges, B goes green and fails to merge, the campaign fails, B is pruned. */
+const prunedFailedMerge = (waves: string[][]) => [
+  event("campaign-start", { ts: "2025-01-01T00:00:00.000Z", waves, slots: 2 }),
+  event("wave-start", { ts: "2025-01-01T00:01:00.000Z", index: 0, tasks: ["801", "802"] }),
+  event("green", { ts: "2025-01-01T00:02:00.000Z", taskId: "801", branch: "agent/801", commits: [] }),
+  event("merged", { ts: "2025-01-01T00:02:30.000Z", taskId: "801", branch: "agent/801" }),
+  event("green", { ts: "2025-01-01T00:03:00.000Z", taskId: "802", branch: "agent/802", commits: [] }),
+  event("failed", { ts: "2025-01-01T00:03:30.000Z", taskId: "802", detail: "error: Your local changes…" }),
+  event("campaign-failed", { ts: "2025-01-01T00:04:00.000Z", index: 0, detail: "802 failed" }),
+  event("prune", { ts: "2025-01-01T00:05:00.000Z", target: "802", removed: ["802"], dropped: ["802"], dropTarget: true }),
+];
+
+test("buildStatus holds a stopped campaign's next unrun wave parked{cleared} once a prune removed its hold", () => {
+  for (const liveness of ["dead", "unknown"] as const) {
+    const status = statusOfLog(prunedFailedMerge([["801", "802"], ["803"]]), liveness);
+    assert.deepEqual(waveHolds(status), [
+      ["completed", undefined],
+      ["parked", "cleared"],
+    ]);
+    assert.equal(campaignState(status.waves.map((w) => w.status)), "parked");
+    assert.equal(cardState(status), "parked");
+  }
+});
+
+test("buildStatus reads a stopped campaign completed when the prune that removed its hold left nothing unrun", () => {
+  const status = statusOfLog(prunedFailedMerge([["801", "802"]]), "dead");
+  assert.equal(campaignState(status.waves.map((w) => w.status)), "completed");
+  assert.equal(cardState(status), "idle");
+});
+
+test("buildStatus keeps an answered question with no live campaign a question park, never cleared", () => {
+  const status = statusOfLog(
+    [
+      event("campaign-start", { ts: "2025-01-01T00:00:00.000Z", waves: [["8"], ["9"]], slots: 1 }),
+      event("wave-start", { ts: "2025-01-01T00:01:00.000Z", index: 0, tasks: ["8"] }),
+      event("spawn", { ts: "2025-01-01T00:02:00.000Z", taskId: "8", running: 1, left: 0 }),
+      event("parked", { ts: "2025-01-01T00:03:00.000Z", taskId: "8", reason: "question" }),
+      event("campaign-parked", { ts: "2025-01-01T00:04:00.000Z", index: 0, reason: "question" }),
+      event("answered", { ts: "2025-01-01T00:05:00.000Z", taskId: "8" }),
+    ],
+    "dead",
+  );
+  assert.equal(status.waves[0].issues[0].status, "parked");
+  assert.equal(status.waves[0].issues[0].reason, "question");
+  assert.deepEqual(waveHolds(status), [
+    ["parked", undefined],
+    ["unstarted", undefined],
+  ]);
 });

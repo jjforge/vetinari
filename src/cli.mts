@@ -24,22 +24,12 @@ import { runTgConnect } from "./tg-connect.ts";
 import { tgSend } from "./telegram.ts";
 import { gh } from "./github.ts";
 import { findMergeCommit } from "./merge.ts";
-import { gateway } from "./gateway.ts";
-import { defaultGatewayServiceIO, gatewayServiceUnsupported, isGatewayServiceVerb, runGatewayService } from "./gateway-service.ts";
 import { runPrune } from "./prune.ts";
 import { expandSelection, makeAskUnderspecified, runCampaignPlan, runFilesetCheck } from "./plan.ts";
 import { runGraft } from "./graft.ts";
 import { runReplan } from "./replan.ts";
 import { Refusal, handleCliError, nativeWindowsRefusal } from "./refusal.ts";
-import {
-  applyLayoutMigration,
-  computeLayoutMigration,
-  describeMigration,
-  resolvedGatewayUnit,
-  scanLayout,
-  systemdUnitPath,
-  writeGatewayUnit,
-} from "./migrate.ts";
+import { applyLayoutMigration, computeLayoutMigration, describeMigration, scanLayout } from "./migrate.ts";
 import { applyInit, computeInit, describeInit, LOCAL_DIR, offerGithubLabels, scanInit } from "./init.ts";
 import {
   applyPathInstall,
@@ -56,8 +46,6 @@ import { readSlowGateLogs } from "./slow-gates.ts";
 import { autoRegister, credentialsExposureWarning, gatewayConfigDir } from "./registry.ts";
 import { liveCampaignPid, projectHasLiveCampaign, resolveHostCeiling, type HostCeiling } from "./lease.ts";
 import { containerShareWeight } from "./config.ts";
-import { serveAllStatus } from "./status.ts";
-import { listDockerBridgeSubnets } from "./docker-peers.ts";
 import { runStatusLine } from "./statusline.ts";
 import {
   computeInstall,
@@ -263,73 +251,11 @@ if (mode === "install") {
   process.exit(0);
 }
 
-// The gateway is a HOST-level daemon fronting every registered project, not a
-// per-project mode — it reads each project's config and secrets live from the
-// registry, so it must run BEFORE the strict cwd config load (which the gateway's
-// own directory need not satisfy).
-if (mode === "gateway") {
-  // macOS has no systemd: refuse install and the lifecycle verbs before resolving a
-  // unit path or spawning systemctl. Bare `gateway` (the foreground daemon) still runs.
-  const unsupported = gatewayServiceUnsupported(process.platform, rest);
-  if (unsupported) throw new Refusal(unsupported);
-  // `gateway install` writes THIS host's resolved unit — a fully absolute node +
-  // tsx-loader + cli invocation — to systemdUnitPath(). The unit can't be a static
-  // committed file: the per-host absolute launch chain (and the crash-loop it fixes,
-  // #133) is what a static `bash -lc 'exec vetinari …'` unit could never carry.
-  if (rest[0] === "install") {
-    const dryRun = rest.includes("--dry-run");
-    const path = systemdUnitPath();
-    const content = resolvedGatewayUnit();
-    console.log(`vetinari gateway install → ${path}\n\n${content}`);
-    if (dryRun) {
-      console.log("(dry run — nothing was written)");
-    } else {
-      writeGatewayUnit(path, content);
-      console.log(
-        `Wrote ${path}. Reload and start it:\n` +
-          `  systemctl --user daemon-reload\n` +
-          `  systemctl --user enable --now vetinari-gateway   # start now + at every login\n` +
-          `  loginctl enable-linger "$USER"                       # and at boot\n` +
-          `Re-run \`vetinari gateway install\` after a node or tsx upgrade — the unit pins their absolute paths.`,
-      );
-    }
-    process.exit(0);
-  }
-  // Service lifecycle: `status|start|stop|restart` wrap `systemctl --user <verb>
-  // vetinari-gateway` (the user unit `gateway install` writes), propagating its
-  // exit code so scripts can rely on it. Any other first token — including none —
-  // falls through to running the daemon in the FOREGROUND, which is what the
-  // systemd unit's ExecStart invokes; that path must stay unchanged.
-  if (isGatewayServiceVerb(rest[0])) {
-    process.exit(await runGatewayService(rest[0], defaultGatewayServiceIO()));
-  }
-  await gateway();
-  process.exit(0);
-}
-
-// status is one dashboard over the host registry, not a per-project mode (ADR
-// 0006): auto-register always populates the registry, so `serveAllStatus` fronts
-// every registered project — a single, no-gateway project is just a one-entry
-// dropdown. Like the gateway, it reads the host registry live and must run BEFORE
-// the strict cwd config load (no project config in cwd is fine).
-if (mode === "status") {
-  const portIdx = rest.indexOf("--port");
-  const hostIdx = rest.indexOf("--host");
-  const port = portIdx >= 0 ? Number(rest[portIdx + 1]) : Number(process.env.VETINARI_STATUS_PORT ?? 8765);
-  const host = hostIdx >= 0 ? rest[hostIdx + 1] : (process.env.VETINARI_STATUS_HOST ?? "127.0.0.1");
-  if (!Number.isInteger(port) || port < 0) throw new Refusal("status --port needs a non-negative integer");
-  if (!host) throw new Refusal("status --host needs a host, e.g. 127.0.0.1 or 0.0.0.0");
-  await serveAllStatus(gatewayConfigDir(), { port, host, dockerPeerSubnets: () => listDockerBridgeSubnets() });
-  // serveAllStatus resolves once it is listening; the process must then stay up
-  // to serve, so park here instead of exiting (an exit would kill the server the
-  // instant it bound). We never fall through to the strict cwd config load.
-  await new Promise<never>(() => {});
-}
-
-// The host commands routed through `parseArgs` (changelog, registry, host, tidy, help and
-// a bare `vetinari`) run here, still before the config load, so they work outside a project;
-// the process exits with the code the handler set once it resolves (`host log --tail`
-// never resolves — it follows until interrupted). An unknown mode is a project command:
+// The host commands routed through `parseArgs` (changelog, registry, host, tidy, gateway,
+// status, help and a bare `vetinari`) run here, still before the config load, so they work
+// outside a project; the process exits with the code the handler set once it resolves
+// (`host log --tail` and `status` never resolve — they serve until interrupted; the
+// gateway daemon resolves when it stops, a SIGTERM included, so that exit is clean). An unknown mode is a project command:
 // it reaches `dispatch`'s usage refusal after the config load, as before.
 const cmd = parseArgs(modeArgv);
 if (isHostCommand(cmd)) {

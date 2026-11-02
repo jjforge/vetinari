@@ -20,6 +20,7 @@ import type { ResolvedConfig } from "./config.ts";
 import { ANSWER_SOURCE_ENV_VAR, parseAgentFlags, parseAnswerSource } from "./config.ts";
 import { renderUsage } from "./help.ts";
 import type { HostCommand } from "./cli-host.ts";
+import { isGatewayServiceVerb, type GatewayServiceVerb } from "./gateway-service.ts";
 import type { HostCeiling, liveCampaignPid, projectHasLiveCampaign } from "./lease.ts";
 import { DOCKERFILE, staleImageWarning } from "./modes.ts";
 import type { build, baseline, campaign, tgTest, requireTelegram, readImageFreshness } from "./modes.ts";
@@ -141,6 +142,10 @@ export type Command =
   | { kind: "registry"; remove: boolean; name?: string }
   | { kind: "host"; log: boolean; limit?: string; follow: boolean; json: boolean }
   | { kind: "tidy"; apply: boolean; all: boolean }
+  // `args` keeps gateway's raw argv tail for `gatewayServiceUnsupported`; any first token
+  // that is not `install` or a service verb (or none) is the foreground daemon run.
+  | { kind: "gateway"; sub: "install" | GatewayServiceVerb | "daemon"; dryRun: boolean; args: string[] }
+  | { kind: "status"; port?: string; host?: string }
   | { kind: "help" }
   // `missing` marks a bare `vetinari` (no mode), which `dispatchHost` refuses before the
   // config load; an unknown mode carries no marker and reaches `dispatch` after it.
@@ -192,6 +197,15 @@ export function parseArgs(argv: string[]): Command {
     }
     case "tidy":
       return { kind: "tidy", apply: rest.includes("--apply"), all: rest.includes("--all") };
+    case "gateway":
+      return {
+        kind: "gateway",
+        sub: rest[0] === "install" || isGatewayServiceVerb(rest[0] ?? "") ? (rest[0] as "install" | GatewayServiceVerb) : "daemon",
+        dryRun: rest.includes("--dry-run"),
+        args: rest,
+      };
+    case "status":
+      return { kind: "status", port: rawHostFlag(rest, "--port"), host: rawHostFlag(rest, "--host") };
     case "build":
       return { kind: "build", baseline: !rest.includes("--no-baseline") };
     case "baseline":

@@ -214,10 +214,36 @@ test("parseArgs reads tidy's --apply and --all, each off by default", () => {
   assert.deepEqual(parseArgs(["tidy", "--all", "--apply"]), { kind: "tidy", apply: true, all: true });
 });
 
+test("parseArgs reads gateway's install [--dry-run] and service verbs, keeping the raw tokens", () => {
+  assert.deepEqual(parseArgs(["gateway", "install"]), { kind: "gateway", sub: "install", dryRun: false, args: ["install"] });
+  assert.deepEqual(parseArgs(["gateway", "install", "--dry-run"]), {
+    kind: "gateway",
+    sub: "install",
+    dryRun: true,
+    args: ["install", "--dry-run"],
+  });
+  for (const verb of ["start", "stop", "restart", "status"])
+    assert.deepEqual(parseArgs(["gateway", verb]), { kind: "gateway", sub: verb, dryRun: false, args: [verb] });
+});
+
+test("parseArgs maps a bare gateway, or any other first token, to the daemon run", () => {
+  assert.deepEqual(parseArgs(["gateway"]), { kind: "gateway", sub: "daemon", dryRun: false, args: [] });
+  assert.deepEqual(parseArgs(["gateway", "serve", "x"]), { kind: "gateway", sub: "daemon", dryRun: false, args: ["serve", "x"] });
+});
+
+test("parseArgs reads status's raw --port and --host, leaving an absent flag out for the handler's default", () => {
+  assert.deepEqual(parseArgs(["status"]), { kind: "status", port: undefined, host: undefined });
+  assert.deepEqual(parseArgs(["status", "--port", "9000", "--host", "0.0.0.0"]), { kind: "status", port: "9000", host: "0.0.0.0" });
+  assert.deepEqual(parseArgs(["status", "--host", "::1"]), { kind: "status", port: undefined, host: "::1" });
+  // A flag given as the last token carries "", so the handler still refuses it.
+  assert.deepEqual(parseArgs(["status", "--port"]), { kind: "status", port: "", host: undefined });
+  assert.deepEqual(parseArgs(["status", "--host"]), { kind: "status", port: undefined, host: "" });
+});
+
 // The host commands `src/cli.mts` still routes inline, ahead of `parseArgs` — matched on
 // a command's first word (so `gateway install` is covered by `gateway`). Each ticket that
 // moves one into `dispatchHost` removes its name; the last one deletes the list.
-const STILL_INLINE = ["statusline", "init", "migrate", "install", "gateway", "status"];
+const STILL_INLINE = ["statusline", "init", "migrate", "install"];
 
 test("every MODES signature parses to a command — none falls through to the unknown-mode usage", () => {
   for (const { signature } of MODES) {

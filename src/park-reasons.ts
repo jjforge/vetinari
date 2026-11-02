@@ -1,4 +1,6 @@
 import { campaignState, type IssueStatus, type WaveStatus } from "./campaign-fold.ts";
+import type { CampaignLiveness } from "./campaign-read.ts";
+import { failureDetailLine } from "./failure-detail.ts";
 
 /**
  * The one park-reason enum (design §2.3), the reason on the parked record, the
@@ -167,4 +169,89 @@ export function campaignParkHold(campaign: ParkHoldCampaign): ParkReason | undef
   for (const wave of waves)
     for (const issue of wave.issues) if (issue.status === "parked" && redriveOnly(issue.reason)) return issue.reason;
   return undefined;
+}
+
+/**
+ * The campaign as {@link campaignHold} reads it, everything passed in by the caller: the display
+ * waves in order (a pruned one flagged) with each member's lifecycle, whether the campaign's
+ * process is alive, and the latest stop marker's `detail`.
+ */
+export interface CampaignHoldInput {
+  waves: readonly {
+    status: WaveStatus;
+    reason?: ParkReason;
+    pruned?: boolean;
+    issues: readonly {
+      id: string;
+      status: IssueStatus;
+      reason?: ParkReason;
+      cause?: FailureCause;
+      /** the full `detail` of the issue's latest `failed` event. */
+      failedDetail?: string;
+    }[];
+  }[];
+  liveness: CampaignLiveness;
+  /** the latest stop marker's `detail`. */
+  stopDetail?: string;
+}
+
+/** One failed issue holding a `failed` campaign: its cause, the detail worth showing, and its move. */
+export interface CampaignHoldFailure {
+  id: string;
+  cause: FailureCause;
+  /** {@link failureDetailLine} of `detail`. */
+  detailLine?: string;
+  detail?: string;
+  move: string;
+}
+
+/**
+ * A stopped campaign's answer — why it is held and what the human does next. `wave` is the held
+ * wave's 1-based position over all display waves, pruned ones included; `holding` names the issues
+ * holding it (none for a wave-level hold no member is parked on).
+ */
+export type CampaignHold =
+  | { state: "parked"; wave: number; reason: ParkReason; move: string; holding: string[]; detail?: string }
+  | { state: "failed"; wave: number; holding: string[]; failed: CampaignHoldFailure[] };
+
+/**
+ * Whether a campaign is stopped, why, and what next — the one answer the CLI, `/status` and the
+ * project page read. Stopped means a held wave (the first live wave that is `parked` or `failed`,
+ * every live wave before it `completed`) on a `dead` campaign; anything else is undefined.
+ *
+ * A parked hold's reason is the held wave's own (`red-base`, `stopped`, `cleared`, wave-level
+ * `crash`), else its first parked member's; the members parked on that reason are the holding
+ * issues, and the first of them names the move's `<id>`. A failed hold lists each failed member
+ * with its cause (`run` when none is derived), its detail line and its move.
+ */
+export function campaignHold(input: CampaignHoldInput): CampaignHold | undefined {
+  if (input.liveness !== "dead") return undefined;
+  const index = input.waves.findIndex((wave) => !wave.pruned && (wave.status === "parked" || wave.status === "failed"));
+  if (index < 0 || input.waves.slice(0, index).some((wave) => !wave.pruned && wave.status !== "completed")) return undefined;
+  const held = input.waves[index]!;
+  if (held.status === "failed") {
+    const failed = held.issues
+      .filter((issue) => issue.status === "failed")
+      .map(({ id, cause = "run", failedDetail: detail }) => {
+        const entry: CampaignHoldFailure = { id, cause, move: recoverySentence(FAILURE_CAUSE_FACTS[cause].move, id) };
+        const detailLine = failureDetailLine(detail);
+        if (detailLine !== undefined) entry.detailLine = detailLine;
+        if (detail !== undefined) entry.detail = detail;
+        return entry;
+      });
+    return { state: "failed", wave: index + 1, holding: failed.map((entry) => entry.id), failed };
+  }
+  const parked = held.issues.filter((issue) => issue.status === "parked");
+  const reason = held.reason ?? parked[0]?.reason;
+  if (!reason) return undefined;
+  const holding = parked.filter((issue) => issue.reason === reason).map((issue) => issue.id);
+  const hold: CampaignHold = {
+    state: "parked",
+    wave: index + 1,
+    reason,
+    move: recoverySentence(PARK_REASON_FACTS[reason].campaignMove, holding[0] ?? ""),
+    holding,
+  };
+  if (input.stopDetail !== undefined && reason !== "crash" && reason !== "cleared") hold.detail = input.stopDetail;
+  return hold;
 }

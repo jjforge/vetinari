@@ -29,6 +29,7 @@ Within a milestone each bold section label appears at most once.
 - [ops] After a project's question chat is re-pointed or its bot token rotated, the running gateway routes replies the way a restart would, without needing one (#693).
 - [user] `vetinari answer` on a park that can't be answered (`stopped`, `outdated-agent`, `conflict`) now gives one consistent refusal that names the reason and the move to make, e.g. "`42` is parked (`stopped`) and can't be answered. `vetinari redrive` to resume the campaign, or `vetinari run 42` for a standalone run." (#685).
 - [user] `vetinari parked` and Telegram's `/status` now always name the same hold for a parked campaign with no parked record — a red-base or crash hold beside an out-of-plan parked record is no longer hidden from `vetinari parked` (#685).
+- [user] A campaign's stop line and its Telegram notice now give the same recovery for every way a wave ends, and a wave held on a question no longer says to `vetinari redrive` after answering — the answer resumes the campaign on its own (#688).
 
 **Bug fixes:**
 - [ops] The changelog fold (`vetinari changelog collect`, and a campaign's per-wave fold) no longer adds entries to a release milestone dated the same day, or deletes a milestone's intro text: it adds only to a milestone of its own title dated today, and otherwise starts a new "Collected changes" milestone above it (#697).
@@ -38,6 +39,8 @@ Within a milestone each bold section label appears at most once.
 - [ops] The gateway no longer re-sends a parked question every announce tick when it can't record the question's message id (for example while the parked directory's lock is held); it logs `gateway-announce-persist-failed` instead, the reply still routes, and one such failure no longer holds up the other projects' announcements and the outbox in that tick (#700).
 - [user] Closing the terminal of a running `vetinari run` now stops it like Ctrl-C: the issue parks `stopped` with its work kept, and its container is closed. It used to leave the container and its agent running with nothing parked (#701).
 - [user] `vetinari answer` now runs the same pre-launch checks as `vetinari redrive` and `vetinari run` before it resumes a campaign or starts a standalone run, so it refuses unwritable mount parents instead of starting (#690).
+- [user] The statusline now shows a crashed campaign's in-flight issues as `parked (crash)`, matching the dashboard; it showed them `running` (#686).
+- [user] An issue's detail sheet now matches its chip: a crashed or archived run's in-flight issue shows `parked (crash)`, and an issue with a parked record shows parked with that record's reason (#686).
 
 ### Collected changes — November 1, 2026
 

@@ -15,8 +15,10 @@ import { campaignState, type IssueStatus, type WaveStatus } from "./campaign-fol
  *   standalone run, a redrive a campaign.
  * - `outdated-agent` — the agent CLI is too old for the model; update the agent CLI (`vetinari
  *   build` for the default Docker image), then redrive. Like `stopped`, it cannot be answered.
+ * - `cleared`  — a stopped campaign whose hold a prune removed, with unrun waves left; redrive. Folded
+ *   onto its next unrun wave, never logged and never announced.
  */
-export type ParkReason = "question" | "stalled" | "conflict" | "red-base" | "crash" | "stopped" | "outdated-agent";
+export type ParkReason = "question" | "stalled" | "conflict" | "red-base" | "crash" | "stopped" | "outdated-agent" | "cleared";
 
 /**
  * Why an issue is `failed` (glossary **Failure cause**), derived from the log with no event field:
@@ -96,6 +98,23 @@ export const PARK_REASON_FACTS: Record<ParkReason, ParkReasonFacts> = {
     issueMove: "update the agent CLI in the project's sandbox (`vetinari build` for the default Docker image), then `vetinari redrive`",
     campaignMove: "update the agent CLI in the project's sandbox (`vetinari build` for the default Docker image), then `vetinari redrive`",
   },
+  cleared: {
+    answerable: false,
+    asksNothing: true,
+    writesParkedRecord: false,
+    issueMove: "`vetinari redrive`",
+    campaignMove: "`vetinari redrive`",
+  },
+};
+
+/**
+ * The move each {@link FailureCause} asks of the human — the failed counterpart of a park reason's
+ * move, in the same form (render it with {@link recoverySentence}). A plain redrive refuses a `run`
+ * failure (re-run it with `--override`) but lands a `merge` failure's pending green.
+ */
+export const FAILURE_CAUSE_FACTS: Record<FailureCause, { move: string }> = {
+  run: { move: "read the run log, then `vetinari prune <id>` or `vetinari redrive --override`" },
+  merge: { move: "fix the checkout, then `vetinari redrive`" },
 };
 
 /**

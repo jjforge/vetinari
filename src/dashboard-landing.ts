@@ -194,7 +194,7 @@ export interface LandingView {
  * order). No precedence ladder: the fold is the single derivation, so a card can never disagree
  * with its waves.
  */
-export const cardState = (status: Pick<CampaignStatus, "waves" | "parked">): RunState => runStateOf(campaignRollup(status).withRecords);
+export const cardState = (status: CampaignStatus): RunState => runStateOf(campaignRollup(status).withRecords);
 
 const runStateOf = (campaign: CampaignState): RunState =>
   campaign === "failed" || campaign === "parked" || campaign === "running" ? campaign : "idle";

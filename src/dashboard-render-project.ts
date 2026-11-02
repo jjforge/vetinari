@@ -1,13 +1,13 @@
 import {
   type ArchivedRunState,
   type CampaignStatus,
-  campaignState,
   inFlightRunning,
   liveWaves,
   type StatusIssue,
   type StatusWave,
   waveLabel,
 } from "./dashboard-model.ts";
+import { campaignRollup } from "./campaign-rollup.ts";
 import { festiveWaveName } from "./festive-names.ts";
 import type { SlowGates } from "./slow-gates.ts";
 import { formatDuration, formatWaveTimeSplit } from "./report.ts";
@@ -61,15 +61,15 @@ export const renderRedriveControl = (status: CampaignStatus, gate: { allowed: bo
   if (!status.waves.length) return "";
   const openBtn = `<button type="button" class="redrive-btn" data-redrive-open${gate.allowed ? "" : " disabled"}>Redrive</button>`;
   if (!gate.allowed) return `<div class="redrive-control">${openBtn}<span class="redrive-reason">${escapeHtml(gate.reason)}</span></div>`;
-  // The resume wave is the first not-fully-completed live wave (design §7) — a pruned wave is out
-  // of the plan; its non-pruned members are what a redrive re-enters. The name falls back to the
-  // project key for an unnamed run.
-  const resume = liveWaves(status).find((wave) => wave.status !== "completed");
-  const members = (resume?.issues ?? [])
+  // The resume wave is the roll-up's next wave to run, the first not-fully-completed live wave
+  // (design §7) — a pruned wave is out of the plan; its non-pruned members are what a redrive
+  // re-enters. The name falls back to the project key for an unnamed run.
+  const resume = campaignRollup(status).nextToRun;
+  const members = (resume?.wave.issues ?? [])
     .filter((issue) => issue.membership !== "pruned")
     .map((issue) => `#${escapeHtml(issue.issueNumber)}`)
     .join(", ");
-  const text = `Redrive <strong>${escapeHtml(status.name || status.project)}</strong>: re-enters wave ${(resume?.index ?? 0) + 1} — ${members} — on <code>${escapeHtml(baseBranch ?? "the base branch")}</code>`;
+  const text = `Redrive <strong>${escapeHtml(status.name || status.project)}</strong>: re-enters wave ${resume?.number ?? 1} — ${members} — on <code>${escapeHtml(baseBranch ?? "the base branch")}</code>`;
   const dialog = `<dialog class="redrive-dialog" data-redrive-dialog><p class="redrive-dialog-text">${text}</p><form method="post" action="/redrive" class="redrive-dialog-actions" data-redrive-form><input type="hidden" name="project" value="${escapeHtml(status.project)}" /><button type="button" class="redrive-cancel" data-redrive-cancel autofocus>Cancel</button><button type="submit" class="redrive-confirm" data-redrive-confirm>Redrive</button></form><p class="redrive-status" data-redrive-status role="status" hidden></p></dialog>`;
   return `<div class="redrive-control">${openBtn}${dialog}</div>`;
 };
@@ -91,7 +91,7 @@ export const renderStopControl = (status: CampaignStatus, gate: { allowed: boole
   const pending = gate.allowed && Boolean(status.stopPending);
   const openBtn = `<button type="button" class="stop-btn" data-stop-open${gate.allowed ? "" : " disabled"}>${pending ? "Stop pending" : "Stop"}</button>`;
   if (!gate.allowed) return `<div class="stop-control">${openBtn}<span class="stop-reason">${escapeHtml(gate.reason)}</span></div>`;
-  const wave = (liveWaves(status).find((w) => w.status !== "completed")?.index ?? 0) + 1;
+  const wave = campaignRollup(status).nextToRun?.number ?? 1;
   const name = `<strong>${escapeHtml(status.name || status.project)}</strong>`;
   const text = pending
     ? `${name} will stop once wave ${wave} finishes and merges. Stop now stops the running agents mid-turn instead and keeps their work for a redrive.`
@@ -170,11 +170,6 @@ const renderWaveLabel = (wave: StatusWave, festiveName?: string) => {
  * the run predates the feature (no offset), so the label degrades to the plain `Wave N`. */
 const festiveNameFor = (status: CampaignStatus, wave: StatusWave, festive: boolean): string | undefined =>
   festive && status.festiveOffset !== undefined ? festiveWaveName(status.festiveOffset, wave.index) : undefined;
-
-/** How many issues the campaign spans, across every wave — the count in the
- * `<name> · N issues · M waves` meta line. */
-const campaignIssueCount = (status: CampaignStatus) =>
-  status.waves.reduce((total, wave) => total + wave.issues.filter((issue) => issue.membership !== "pruned").length, 0);
 
 /** A wave's merged tally — how many of its issues have completed, out of its total —
  * shown on the right of an open wave card's head and on a closed wave's chip. */
@@ -297,8 +292,7 @@ const renderWaves = (status: CampaignStatus, prune: boolean, interactive: boolea
  * `<p class="campaign-meta">` string every non-graft surface renders. M counts the live
  * waves only — a pruned wave is out of the plan. */
 const renderCampaignMeta = (status: CampaignStatus) => {
-  const issueCount = campaignIssueCount(status);
-  const waveCount = liveWaves(status).length;
+  const { issueCount, liveWaveCount: waveCount } = campaignRollup(status);
   return `<p class="campaign-meta">${status.name ? `<span class="campaign-name">${escapeHtml(status.name)}</span> · ` : ""}${issueCount} issue${issueCount === 1 ? "" : "s"} · ${waveCount} wave${waveCount === 1 ? "" : "s"}${baseGatesSuffix(status)}</p>`;
 };
 
@@ -770,7 +764,7 @@ ${
   // control, design §11/#325, and the Stop control), laid out as one summary row.
   status.waves.length
     ? opts.graft
-      ? `<div class="campaign-summary">${renderCampaignMeta(status)}<div class="campaign-controls">${renderGraftInline(status)}${renderRedriveControl(status, redriveAllowed(campaignState(liveWaves(status).map((wave) => wave.status)), Boolean(opts.leaseLive), liveWaves(status)), opts.baseBranch)}${renderStopControl(status, stopAllowed(Boolean(opts.leaseLive)))}</div></div>`
+      ? `<div class="campaign-summary">${renderCampaignMeta(status)}<div class="campaign-controls">${renderGraftInline(status)}${renderRedriveControl(status, redriveAllowed(campaignRollup(status).fold, Boolean(opts.leaseLive), liveWaves(status)), opts.baseBranch)}${renderStopControl(status, stopAllowed(Boolean(opts.leaseLive)))}</div></div>`
       : renderCampaignMeta(status)
     : ""
 }

@@ -6,7 +6,6 @@
 // pins every shape.
 import {
   buildAllStatus,
-  campaignState,
   liveWaves,
   parkReasonFromEvent,
   type CampaignState,
@@ -16,6 +15,7 @@ import {
   type ParkReason,
   type WaveStatus,
 } from "./dashboard-model.ts";
+import { campaignRollup } from "./campaign-rollup.ts";
 import { listProjects, type ProjectPointer } from "./registry.ts";
 import type { RouteHandler } from "./dashboard-http.ts";
 
@@ -64,15 +64,12 @@ export interface V1Parked {
 }
 
 /**
- * A campaign's v1 status: the campaign fold over its live waves, except that a parked record
- * reads `parked` over a `running`/`completed`/`unstarted` fold (a `failed` fold stays `failed`) —
- * `cardState`'s rule without its collapse to `idle`, so a park that outlived its log still reads
- * `parked`. No waves fold to `unstarted`.
+ * A campaign's v1 status: its roll-up with records ({@link campaignRollup}'s `withRecords`) — the
+ * campaign fold over its live waves, which a parked record turns `parked` (a `failed` fold stays
+ * `failed`), `cardState`'s rule without its collapse to `idle`, so a park that outlived its log
+ * still reads `parked`. No waves fold to `unstarted`.
  */
-export const apiV1CampaignState = (status: Pick<CampaignStatus, "waves" | "parked">): CampaignState => {
-  const fold = campaignState(liveWaves(status).map((wave) => wave.status));
-  return status.parked.length && fold !== "failed" ? "parked" : fold;
-};
+export const apiV1CampaignState = (status: Pick<CampaignStatus, "waves" | "parked">): CampaignState => campaignRollup(status).withRecords;
 
 /** The v1 detail of one project's campaign — its live waves (a wholly-pruned wave left out) and its parked records. */
 export const apiV1Campaign = (status: CampaignStatus, pointer: Pick<ProjectPointer, "repo">): V1Campaign => ({
@@ -101,12 +98,21 @@ export const apiV1Campaign = (status: CampaignStatus, pointer: Pick<ProjectPoint
 
 /** One project's v1 summary — its campaign's name, status, and every live, unpruned member counted by status. */
 export const apiV1ProjectSummary = (status: CampaignStatus, pointer: Pick<ProjectPointer, "repo">): V1ProjectSummary => {
-  const issues: Record<IssueStatus, number> = { unstarted: 0, running: 0, parked: 0, completed: 0, failed: 0 };
-  for (const wave of liveWaves(status)) for (const issue of wave.issues) if (issue.membership !== "pruned") issues[issue.status]++;
+  const { withRecords, counts } = campaignRollup(status);
   return {
     project: status.project,
     repo: pointer.repo ?? null,
-    campaign: { name: status.name ?? null, status: apiV1CampaignState(status), issues },
+    campaign: {
+      name: status.name ?? null,
+      status: withRecords,
+      issues: {
+        unstarted: counts.unstarted,
+        running: counts.running,
+        parked: counts.parked,
+        completed: counts.completed,
+        failed: counts.failed,
+      },
+    },
   };
 };
 

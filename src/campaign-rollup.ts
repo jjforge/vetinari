@@ -22,7 +22,7 @@ export interface CampaignRollup {
    * what the landing card and the v1 routes read. */
   withRecords: CampaignState;
   /** how many of the live plan's issues are in each lifecycle state — a pruned issue left the plan
-   * and counts in none. Keyed in the v1 API's wire order. */
+   * and counts in none. */
   counts: Record<IssueStatus, number>;
   /** how many issues the live plan holds, pruned ones left out. */
   issueCount: number;

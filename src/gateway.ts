@@ -30,9 +30,7 @@ import { PARK_REASON_FACTS, campaignParkHold, recoverySentence } from "./park-re
 import {
   buildAllStatus,
   campaignRunning,
-  campaignState,
   extractParkedDetails,
-  liveWaves,
   logFileOf,
   readEventLog,
   serveAllStatus,
@@ -40,6 +38,7 @@ import {
   type CampaignStatus,
   type IssueStatus,
 } from "./status.ts";
+import { campaignRollup } from "./campaign-rollup.ts";
 import { listDockerBridgeSubnets } from "./docker-peers.ts";
 import { newReplyIndex, questionDestinationName, type ReplyIndex } from "./reply-index.ts";
 import { TG_POLL_TIMEOUT_S, botId, newPollBackoff, tgPoll, tgSend, type TgConn, type TgFailure, type TgMsg } from "./telegram.ts";
@@ -601,16 +600,16 @@ export function formatParkAnnouncement(project: string, record: ParkedRecord): s
 export function formatGatewayStatus(statuses: CampaignStatus[]): string {
   const lines: string[] = ["📊 Gateway status"];
   for (const s of statuses) {
-    // A pruned wave is out of the plan, so it does not fold into the state; the in-flight wave
-    // is numbered by its display index, as the dashboard and event log number it.
-    const waves = liveWaves(s);
-    const state = campaignState(waves.map((w) => w.status));
-    const running = waves.find((w) => w.status === "running");
+    // The bare fold (a parked record does not force `parked` here); the in-flight wave is numbered
+    // over every display wave, as the dashboard and event log number it; the counts leave pruned
+    // members out — they left the plan.
+    const { fold: state, waveInFlight, counts } = campaignRollup(s);
     lines.push(
       "",
-      running ? `${s.project} · ${state.toUpperCase()} · wave ${running.index + 1} in flight` : `${s.project} · ${state.toUpperCase()}`,
+      waveInFlight
+        ? `${s.project} · ${state.toUpperCase()} · wave ${waveInFlight.number} in flight`
+        : `${s.project} · ${state.toUpperCase()}`,
     );
-    const counts = stateCounts(s);
     const countLine = STATE_ORDER.filter((k) => counts[k] > 0)
       .map((k) => `${STATE_WORD[k]} ${counts[k]}`)
       .join(" · ");
@@ -649,14 +648,6 @@ const STATE_WORD: Record<IssueStatus, string> = {
   failed: "failed",
   completed: "completed",
 };
-
-/** Tally a project's issues by state for the `/status` counts, skipping pruned
- * members — they left the plan, so they never count toward the live state totals. */
-function stateCounts(status: CampaignStatus): Record<IssueStatus, number> {
-  const counts: Record<IssueStatus, number> = { unstarted: 0, running: 0, parked: 0, failed: 0, completed: 0 };
-  for (const wave of status.waves) for (const issue of wave.issues) if (issue.membership !== "pruned") counts[issue.status]++;
-  return counts;
-}
 
 /**
  * The seams the poll loop drives, all injected so the loop is testable without a

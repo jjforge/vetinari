@@ -42,6 +42,9 @@ Within a milestone each bold section label appears at most once.
 - [user] The statusline now shows a crashed campaign's in-flight issues as `parked (crash)`, matching the dashboard; it showed them `running` (#686).
 - [user] An issue's detail sheet now matches its chip: a crashed or archived run's in-flight issue shows `parked (crash)`, and an issue with a parked record shows parked with that record's reason (#686).
 - [user] The dashboard's landing card now numbers its wave the way the project page, the statusline and Telegram's `/status` do — out of every wave in the plan, one a prune emptied included — so after a prune empties a wave the card no longer shows a different wave number. With no wave in flight, the card names the next wave to run (#687).
+- [user] A stopped campaign no longer reads `idle` on the dashboard. One whose hold a prune removed, with waves left to run, holds its next wave `parked` with the new reason `cleared` (redrive to continue). One that died between waves, or after it started and before its first wave, with no stop recorded, holds its next wave `parked` `crash` (#704).
+- [user] A `failed` issue now says why: its failure cause, `run` (the run ended without a green) or `merge` (it went green but the green could not land, for a reason other than a conflict), then the `error:`/`fatal:` line from its failure. A merge failure no longer keeps its stale "pending merge onto the base" text. The activity feed and the landing card's last-event line read `#<id> failed: <that line>` and no longer claim every failed issue "could not be made green" (#704).
+- [api] `ParkReason` gains `cleared`; the issue lifecycle gains `cause?: "run" | "merge"` on a `failed` issue (#704).
 
 ### Collected changes — November 1, 2026
 

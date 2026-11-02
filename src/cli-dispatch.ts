@@ -140,6 +140,7 @@ export type Command =
   | { kind: "changelog"; collect: boolean; title?: string }
   | { kind: "registry"; remove: boolean; name?: string }
   | { kind: "host"; log: boolean; limit?: string; follow: boolean; json: boolean }
+  | { kind: "tidy"; apply: boolean; all: boolean }
   | { kind: "help" }
   // `missing` marks a bare `vetinari` (no mode), which `dispatchHost` refuses before the
   // config load; an unknown mode carries no marker and reaches `dispatch` after it.
@@ -189,6 +190,8 @@ export function parseArgs(argv: string[]): Command {
         json: opts.includes("--json"),
       };
     }
+    case "tidy":
+      return { kind: "tidy", apply: rest.includes("--apply"), all: rest.includes("--all") };
     case "build":
       return { kind: "build", baseline: !rest.includes("--no-baseline") };
     case "baseline":

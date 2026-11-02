@@ -9,16 +9,19 @@
  * `Refusal` that `handleCliError` (`src/refusal.ts`) turns into exit 4.
  */
 import { mkdirSync, watch } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Command } from "./cli-dispatch.ts";
 import { applyCollect, describeFragmentNearMisses, formatMilestoneDate, FRAGMENT_DIR } from "./changelog.ts";
+import { loadConfig, resolveConfigPath, type ResolvedConfig } from "./config.ts";
 import { renderUsage } from "./help.ts";
 import { hostLogTarget, readHostLog, readHostLogLines, renderHostEvent } from "./log.ts";
+import { applyTidy, computeTidy, describeRegistryDedup, describeTidy, scanTidy, tidyIsEmpty, type TidyTarget } from "./merge.ts";
 import { Refusal } from "./refusal.ts";
-import { gatewayConfigDir, removePointer } from "./registry.ts";
+import { computeRegistryDedup, gatewayConfigDir, listProjects, removePointer } from "./registry.ts";
 
 /** The `Command` kinds `dispatchHost` owns; every other kind is a project command for `dispatch`. */
-export type HostCommand = Extract<Command, { kind: "changelog" | "registry" | "host" | "help" }> | { kind: "usage"; missing: true };
+export type HostCommand =
+  Extract<Command, { kind: "changelog" | "registry" | "host" | "tidy" | "help" }> | { kind: "usage"; missing: true };
 
 /** Does `cmd` run before the config load, through `dispatchHost`? */
 export function isHostCommand(cmd: Command): cmd is HostCommand {
@@ -26,6 +29,7 @@ export function isHostCommand(cmd: Command): cmd is HostCommand {
     case "changelog":
     case "registry":
     case "host":
+    case "tidy":
     case "help":
       return true;
     case "usage":
@@ -58,6 +62,13 @@ export interface HostDeps {
    * resolves once it has delivered its changes.
    */
   watchHostLog: (onChange: () => void) => Promise<void>;
+  listProjects: typeof listProjects;
+  computeRegistryDedup: typeof computeRegistryDedup;
+  resolveConfigPath: typeof resolveConfigPath;
+  loadConfig: typeof loadConfig;
+  scanTidy: typeof scanTidy;
+  computeTidy: typeof computeTidy;
+  applyTidy: typeof applyTidy;
 }
 
 /** The real effects `src/cli.mts` runs a host command with. */
@@ -84,6 +95,13 @@ export function defaultHostDeps(): HostDeps {
       watch(logsDir, onChange);
       return new Promise<never>(() => {});
     },
+    listProjects,
+    computeRegistryDedup,
+    resolveConfigPath,
+    loadConfig,
+    scanTidy,
+    computeTidy,
+    applyTidy,
   };
 }
 
@@ -96,6 +114,8 @@ export async function dispatchHost(cmd: HostCommand, deps: HostDeps): Promise<vo
       return registryRemove(cmd, deps);
     case "host":
       return hostLog(cmd, deps);
+    case "tidy":
+      return tidy(cmd, deps);
     case "help":
       // Help is not a refusal (ADR: CLI exit codes): usage on stdout, no exit code set.
       deps.log(renderUsage());
@@ -221,4 +241,72 @@ async function hostLog(cmd: Extract<Command, { kind: "host" }>, deps: HostDeps):
     seen = lines.length;
     emitLines(fresh);
   });
+}
+
+/**
+ * `tidy` reconciles drift a human-in-the-loop resolution leaks (ADR 0013). It reads each
+ * project's git + parked records + event log and, by default, only PRINTS the plan.
+ * `--all` sweeps the whole host registry, so it needs no project config in cwd.
+ */
+async function tidy(cmd: Extract<Command, { kind: "tidy" }>, deps: HostDeps): Promise<void> {
+  // A TidyTarget carries the absolute paths git + the fragment/parked scans read,
+  // resolved against the project's own root (cwd for one project, the registered
+  // root under --all) so a config's relative stateDir lands in the right place.
+  const targetFor = (c: ResolvedConfig, root: string): TidyTarget => ({
+    project: c.project,
+    root,
+    baseBranch: c.baseBranch,
+    branchPrefix: c.branchPrefix,
+    parkedDir: resolve(root, c.parkedDir),
+    stateDir: resolve(root, c.stateDir),
+    logFile: resolve(root, c.logFile),
+    fragmentsDir: resolve(root, FRAGMENT_DIR),
+    changelogPath: resolve(root, "CHANGELOG.md"),
+  });
+
+  const targets: TidyTarget[] = [];
+  if (cmd.all) {
+    const pointers = deps.listProjects(deps.gatewayConfigDir);
+    // Registry dedup is a whole-host-registry concern: drop provably-dead duplicate-
+    // `projectRoot` pointers, then don't also per-project-tidy a pointer we're
+    // deregistering as a duplicate (its canonical twin covers that same repo).
+    const registryDrops = deps.computeRegistryDedup(pointers);
+    if (registryDrops.length) {
+      deps.log(describeRegistryDedup(registryDrops));
+      if (cmd.apply) for (const d of registryDrops) deps.removePointer(deps.gatewayConfigDir, d.drop);
+    }
+    const dropped = new Set(registryDrops.map((d) => d.drop));
+    for (const p of pointers) {
+      if (dropped.has(p.project)) continue;
+      const resolved = deps.resolveConfigPath(p.projectRoot);
+      if (!resolved) {
+        deps.error(`tidy --all: skipping ${p.project} — no vetinari config under ${p.projectRoot}`);
+        continue;
+      }
+      targets.push(targetFor(await deps.loadConfig(resolved.path), p.projectRoot));
+    }
+    if (!targets.length && !registryDrops.length) {
+      deps.log("tidy --all: no registered projects to reconcile.");
+      return;
+    }
+  } else {
+    const cwd = deps.cwd();
+    const resolved = deps.resolveConfigPath(cwd);
+    if (!resolved)
+      throw new Refusal(
+        "tidy needs a vetinari project — run it from a project root, or use `tidy --all` to sweep every registered project.",
+      );
+    targets.push(targetFor(await deps.loadConfig(resolved.path), cwd));
+  }
+
+  for (const target of targets) {
+    const plan = deps.computeTidy(deps.scanTidy(target));
+    deps.log(describeTidy(target.project, plan));
+    if (cmd.apply && !tidyIsEmpty(plan)) {
+      const nearMisses = deps.applyTidy(target, plan);
+      deps.log(plan.fold.length ? "  → applied — review the CHANGELOG.md fold and commit it." : "  → applied.");
+      if (nearMisses.length) deps.log(`  ${describeFragmentNearMisses(nearMisses)}`);
+    }
+  }
+  if (!cmd.apply) deps.log("\n(dry run — nothing changed; pass --apply to act)");
 }

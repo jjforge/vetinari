@@ -15,7 +15,6 @@ import {
   graceWaitForAnswer,
   childSpawnOptions,
   markMergedIssues,
-  reconcileResumeWave,
   waveParkReason,
   queue,
   requireTelegram,
@@ -1472,70 +1471,6 @@ test("redrive refuses a torn parked record before spawning anything, naming the 
     (e: unknown) => e instanceof Refusal && e.message.includes(record),
   );
   assert.deepEqual(spawned, [], "nothing spawned before the refusal");
-});
-
-test("reconcileResumeWave resumes a crashed member's session and runs the rest fresh (design §7)", () => {
-  // 101 banked (completed), 102 a recordless crash with a resumable session on a branch with
-  // commits, 103 unstarted. Only the crash carries a session out; the fresh runs carry none.
-  const outcomes = new Map<string, string>([
-    ["101", "completed"],
-    ["102", "parked"],
-    ["103", "unstarted"],
-  ]);
-  const resumeSessionFor = (id: string) => (id === "102" ? "sess-102" : undefined);
-  const { toRun, pre, resume } = reconcileResumeWave(
-    ["101", "102", "103"],
-    outcomes,
-    () => false, // 102's record is gone — a crash holds nothing
-    false,
-    new Set(),
-    resumeSessionFor,
-  );
-
-  assert.deepEqual(pre, { "101": "green" }, "the banked member is handed to integration");
-  assert.deepEqual(toRun, ["102", "103"], "the crash and the unstarted member both run");
-  assert.deepEqual(resume, { "102": "sess-102" }, "only the crash resumes its session; the unstarted runs fresh");
-});
-
-test("reconcileResumeWave runs a crashed member fresh when its session cannot be resumed — no commits / non-resumable (design §7)", () => {
-  // The resolver yields nothing (no commits on the branch, or a non-resumable provider): the
-  // crash still re-runs, but fresh — no session in the resume map.
-  const { toRun, resume } = reconcileResumeWave(
-    ["102"],
-    new Map([["102", "parked"]]),
-    () => false,
-    false,
-    new Set(),
-    () => undefined,
-  );
-
-  assert.deepEqual(toRun, ["102"], "the crash re-runs");
-  assert.deepEqual(resume, {}, "with no resumable session it runs fresh");
-});
-
-test("reconcileResumeWave never resumes an answered park or a --override failed re-run (design §7)", () => {
-  // The resolver would happily hand a session to either, but the reconciler only consults it on
-  // the crash/unstarted spawn paths: an answered park re-runs via its own record, and a failed
-  // --override re-run is an explicit fresh start.
-  const outcomes = new Map<string, string>([
-    ["201", "parked"], // answered park — record present, so parkHoldsWave is false but it is NOT a crash
-    ["202", "failed"],
-  ]);
-  const { toRun, resume } = reconcileResumeWave(
-    ["201", "202"],
-    outcomes,
-    () => false,
-    true, // --override
-    new Set(),
-    () => "SHOULD-NOT-BE-USED",
-  );
-
-  assert.deepEqual(toRun.sort(), ["201", "202"], "both re-run");
-  assert.deepEqual(
-    resume,
-    { "201": "SHOULD-NOT-BE-USED" },
-    "the resolver alone gates: the campaign returns undefined for an answered park, never the failed re-run",
-  );
 });
 
 // Seed a wave-0 crash for 102 that recorded a session before the process died: 101 merged green,

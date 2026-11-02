@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { event } from "./event-log.ts";
 import type { ParkedRecord } from "./state.ts";
-import { readCampaign } from "./campaign-read.ts";
+import { admissionOf, readCampaign } from "./campaign-read.ts";
+import { Refusal } from "./refusal.ts";
+import { unreadableParkedRefusal } from "./state.ts";
 
 // A crashed wave: 801 parked on a question and was answered, 802 still in flight when the log ends
 // with no stop marker. Whether the run is still there is the liveness mode's to say.
@@ -83,4 +85,101 @@ test("readCampaign reads an answered in-plan parked record running under `live`,
       liveness,
     );
   }
+});
+
+// A redrive's resume wave (design §7): 101 merged, 102 a crash that left a session on its branch and
+// no parked record, 103 never started.
+const resumeWave = [
+  event("campaign-start", { ts: "2026-09-02T04:00:00.000Z", waves: [["101", "102", "103"]], slots: 3 }),
+  event("wave-start", { ts: "2026-09-02T04:01:00.000Z", index: 0, tasks: ["101", "102", "103"] }),
+  event("spawn", { ts: "2026-09-02T04:02:00.000Z", taskId: "101", running: 1, left: 2 }),
+  event("spawn", { ts: "2026-09-02T04:02:01.000Z", taskId: "102", running: 2, left: 1 }),
+  event("turn", { ts: "2026-09-02T04:03:00.000Z", taskId: "102", turn: 0, sessionId: "sess-102", summary: "" }),
+  event("green", { ts: "2026-09-02T04:04:00.000Z", taskId: "101", branch: "agent/101", commits: [] }),
+  event("merged", { ts: "2026-09-02T04:05:00.000Z", taskId: "101" }),
+];
+const resumable = { resumable: true, branchHasCommits: () => true };
+
+test("admissionOf resumes a crashed member's session and runs the rest fresh (design §7)", () => {
+  const read = readCampaign(resumeWave, [], "live");
+  assert.deepEqual(admissionOf(read, "102", resumable), { kind: "resumed", session: "sess-102" });
+  assert.deepEqual(admissionOf(read, "103", resumable), { kind: "fresh" }, "an unstarted member has no session to resume");
+});
+
+test("admissionOf runs a crashed member fresh when its session cannot be resumed — no commits / non-resumable (design §7)", () => {
+  const read = readCampaign(resumeWave, [], "live");
+  assert.deepEqual(admissionOf(read, "102", { resumable: false, branchHasCommits: () => true }), { kind: "fresh" }, "non-resumable");
+  assert.deepEqual(admissionOf(read, "102", { resumable: true, branchHasCommits: () => false }), { kind: "fresh" }, "no commits");
+});
+
+// The prior run of the resume wave stopped with 201 parked on a question (its session recorded) and
+// 202 failed. Each test supplies the parked records the redrive finds on disk.
+const parkedAndFailed = [
+  event("campaign-start", { ts: "2026-09-02T04:00:00.000Z", waves: [["201", "202"]], slots: 2 }),
+  event("wave-start", { ts: "2026-09-02T04:01:00.000Z", index: 0, tasks: ["201", "202"] }),
+  event("spawn", { ts: "2026-09-02T04:02:00.000Z", taskId: "201", running: 1, left: 1 }),
+  event("spawn", { ts: "2026-09-02T04:02:01.000Z", taskId: "202", running: 2, left: 0 }),
+  event("turn", { ts: "2026-09-02T04:09:00.000Z", taskId: "201", turn: 0, sessionId: "sess-201", summary: "" }),
+  event("parked", { ts: "2026-09-02T04:10:00.000Z", taskId: "201", reason: "question" }),
+  event("failed", { ts: "2026-09-02T04:11:00.000Z", taskId: "202" }),
+  event("campaign-parked", { ts: "2026-09-02T04:12:00.000Z" }),
+];
+const answered = (rec: ParkedRecord): ParkedRecord => ({ ...rec, answer: "use A", answeredAt: "2026-09-02T05:00:00.000Z" });
+
+test("admissionOf never resumes an answered park, and refuses a failed member (design §7)", () => {
+  const read = readCampaign(parkedAndFailed, [answered(record("201", "question"))], "live");
+  assert.deepEqual(admissionOf(read, "201", resumable), { kind: "fresh" }, "the child re-admits by consuming the answer");
+  assert.deepEqual(admissionOf(read, "202", resumable), { kind: "refused" });
+});
+
+test("admissionOf holds an unanswered question park, but not a stopped or outdated-agent one", () => {
+  assert.deepEqual(admissionOf(readCampaign(parkedAndFailed, [record("201", "question")], "live"), "201", resumable), { kind: "held" });
+  for (const reason of ["stopped", "outdated-agent"] as const) {
+    const read = readCampaign(parkedAndFailed, [record("201", reason)], "live");
+    assert.deepEqual(admissionOf(read, "201", resumable), { kind: "fresh" }, reason);
+  }
+});
+
+test("admissionOf refuses a failed member, even one holding an answered record", () => {
+  const read = readCampaign(parkedAndFailed, [answered(record("202", "question"))], "live");
+  assert.deepEqual(admissionOf(read, "202", resumable), { kind: "refused" });
+});
+
+test("admissionOf banks a merged member and one whose green is still pending, even after a failure", () => {
+  assert.deepEqual(admissionOf(readCampaign(resumeWave, [], "live"), "101", resumable), { kind: "banked" }, "merged");
+  const pending = [...parkedAndFailed, event("green", { ts: "2026-09-02T05:10:00.000Z", taskId: "201", branch: "agent/201", commits: [] })];
+  assert.deepEqual(admissionOf(readCampaign(pending, [], "live"), "201", resumable), { kind: "banked" }, "pending green");
+  const failedThenGreen = [
+    ...parkedAndFailed.slice(0, 7),
+    event("green", { ts: "2026-09-02T04:11:30.000Z", taskId: "202", branch: "agent/202", commits: [] }),
+    event("failed", { ts: "2026-09-02T04:11:40.000Z", taskId: "202" }),
+  ];
+  const read = readCampaign(failedThenGreen, [], "live");
+  assert.equal(read.loggedOutcome("202"), "failed");
+  assert.deepEqual(admissionOf(read, "202", resumable), { kind: "banked" }, "a failed member with a pending green");
+});
+
+test("readCampaign keeps the raw parked records and the fold's outcome before the record overlay", () => {
+  const raw = answered(record("202", "question"));
+  const read = readCampaign(parkedAndFailed, [raw], "live");
+  assert.deepEqual(read.records, [raw]);
+  assert.deepEqual(read.record("202"), raw);
+  assert.equal(read.record("201"), undefined);
+  assert.equal(read.hasRecord("202"), true);
+  assert.equal(read.hasRecord("201"), false);
+  assert.equal(read.lifecycle("202").state, "parked", "the overlay forces the record's issue parked");
+  assert.equal(read.loggedOutcome("202"), "failed", "but the logged outcome is the fold's");
+  assert.equal(read.loggedOutcome("201"), "parked");
+});
+
+test("a torn parked record exists for the read, refuses on read, and refuses only a parked member's admission", () => {
+  const torn = (taskId: string) => [{ taskId, path: `/p/parked/${taskId}.json` }];
+  const parked = readCampaign(parkedAndFailed, [], "live", torn("201"));
+  assert.equal(parked.hasRecord("201"), true);
+  const refusal = (e: unknown) => e instanceof Refusal && e.message === unreadableParkedRefusal("/p/parked/201.json", "201").message;
+  assert.throws(() => parked.record("201"), refusal);
+  assert.throws(() => admissionOf(parked, "201", resumable), refusal, "a parked member reads its record, so it refuses");
+
+  const running = readCampaign(resumeWave, [], "live", torn("102"));
+  assert.deepEqual(admissionOf(running, "102", resumable), { kind: "fresh" }, "a running member never reads its record");
 });

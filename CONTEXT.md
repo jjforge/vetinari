@@ -413,8 +413,10 @@ _Avoid_: run title.
 **Admission**:
 How a [[wave]] member enters its wave's drain, decided from the campaign's state:
 `fresh` (run from the start), `resumed` (continue its recorded session), `banked`
-(its green is already won, so it lands without running) or `held` (it stays
-[[parked]] on a human). A re-admit is a `held` member admitted again once answered.
+(its green is already won, so it lands without running), `held` (it stays
+[[parked]] on a human) or `refused` (it [[failed]] with no green to land, so a
+[[redrive]] won't run it: [[prune]] it, or redrive with `--override` to run it
+`fresh`). A re-admit is a `held` member admitted again once answered.
 _Avoid_: move (the human's six moves), entry.
 
 ### Changelog

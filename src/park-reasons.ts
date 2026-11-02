@@ -1,4 +1,4 @@
-import { campaignState, type IssueStatus, type WaveStatus } from "./campaign-fold.ts";
+import { type IssueStatus, type WaveStatus } from "./campaign-fold.ts";
 import type { CampaignLiveness } from "./campaign-read.ts";
 import { failureDetailLine } from "./failure-detail.ts";
 
@@ -42,7 +42,7 @@ export interface ParkReasonFacts {
    * record is consumed when the run next starts — a redrive (or `vetinari run <id>`) re-runs it. */
   asksNothing: boolean;
   /** the park leaves a per-issue parked record; `red-base`/`crash` write none (`src/archive.ts`),
-   * so only the campaign's own fold sees them ({@link campaignParkHold}). */
+   * so only the campaign's own fold sees them ({@link campaignHold}). */
   writesParkedRecord: boolean;
   /** the move one parked issue asks of the human (user guide park reasons, #578). */
   issueMove: string;
@@ -132,46 +132,6 @@ export function recoverySentence(move: string, issue: string): string {
 }
 
 /**
- * The campaign as {@link campaignParkHold} reads it: its waves (a pruned one flagged, as the
- * display waves carry it) with each wave's own hold and its members' lifecycles, and the parked
- * records still held in the current plan. A `CampaignStatus` is one as it stands; the CLI builds
- * one from `reduceCampaign`.
- */
-export interface ParkHoldCampaign {
-  waves: readonly {
-    status: WaveStatus;
-    reason?: ParkReason;
-    pruned?: boolean;
-    issues: readonly { status: IssueStatus; reason?: ParkReason }[];
-  }[];
-  /** the in-plan parked records still held on a human — answered parks a live campaign will
-   * re-admit are not among them. Only their presence is read. */
-  parked: readonly unknown[];
-}
-
-/**
- * The redrive-only reason a parked campaign is held on when no parked record is listed — so a
- * surface that lists only the records (`vetinari parked`, `/status`) can name the hold and its
- * campaign-level move instead of misreporting a parked campaign as idle (#391). `red-base`/`crash`
- * write no record at all; a `conflict`/`stopped`/`outdated-agent` record outside the current plan
- * is not listed either. Reads live waves only — a pruned wave is out of the plan — and returns the
- * parked wave's own redrive-only reason, else the first parked member's. Undefined when the
- * campaign does not fold to `parked`, or when any parked record is listed (it names the hold itself).
- */
-export function campaignParkHold(campaign: ParkHoldCampaign): ParkReason | undefined {
-  if (campaign.parked.length) return undefined;
-  const waves = campaign.waves.filter((wave) => !wave.pruned);
-  if (campaignState(waves.map((wave) => wave.status)) !== "parked") return undefined;
-  const redriveOnly = (reason: ParkReason | undefined): reason is ParkReason =>
-    reason !== undefined && !PARK_REASON_FACTS[reason].answerable;
-  const waveReason = waves.find((wave) => redriveOnly(wave.reason))?.reason;
-  if (waveReason) return waveReason;
-  for (const wave of waves)
-    for (const issue of wave.issues) if (issue.status === "parked" && redriveOnly(issue.reason)) return issue.reason;
-  return undefined;
-}
-
-/**
  * The campaign as {@link campaignHold} reads it, everything passed in by the caller: the display
  * waves in order (a pruned one flagged) with each member's lifecycle, whether the campaign's
  * process is alive, and the latest stop marker's `detail`.
@@ -254,4 +214,17 @@ export function campaignHold(input: CampaignHoldInput): CampaignHold | undefined
   };
   if (input.stopDetail !== undefined && reason !== "crash" && reason !== "cleared") hold.detail = input.stopDetail;
   return hold;
+}
+
+/**
+ * The lines under a stopped campaign's headline, shared by `vetinari parked` and `/status`: a parked
+ * hold's holding issues and its detail's first line; a failed hold's one line per failure.
+ */
+export function campaignHoldLines(hold: CampaignHold): string[] {
+  if (hold.state === "failed") return hold.failed.map((f) => `#${f.id} (${f.cause})${f.detailLine ? `: ${f.detailLine}` : ""} — ${f.move}`);
+  const detailLine = hold.detail?.split("\n")[0]?.trim();
+  return [
+    ...(hold.holding.length ? [`holding: ${hold.holding.map((id) => `#${id}`).join(", ")}`] : []),
+    ...(detailLine ? [detailLine] : []),
+  ];
 }

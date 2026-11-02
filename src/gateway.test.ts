@@ -26,7 +26,6 @@ import {
   newOutboxBackoff,
   newPendingConfirms,
   outboxSend,
-  campaignParkMove,
   parkRecoveryMove,
   parseGatewayCommand,
   pollLoop,
@@ -989,7 +988,6 @@ test("parkRecoveryMove: `outdated-agent` is redrive-only and names `vetinari bui
   assert.match(move, /vetinari build[\s\S]*redrive/);
   assert.doesNotMatch(move, /reply/i);
   assert.ok(!PARK_REASON_FACTS["outdated-agent"].answerable);
-  assert.match(campaignParkMove("outdated-agent"), /vetinari build[\s\S]*redrive/);
 });
 
 test("formatParkAnnouncement uses the notice skeleton: header, question, exact recovery move", () => {
@@ -1163,12 +1161,13 @@ test("formatGatewayStatus names a redrive-only park and its recovery, never 'not
       project: "vetinari",
       waves: [{ index: 0, status: "parked", reason: "red-base", issues: [statusIssue({ status: "completed" })] }],
       parked: [],
+      liveness: "dead",
     }),
   ]);
 
   assert.match(text, /vetinari · PARKED/);
   assert.doesNotMatch(text, /nothing parked/i, "a parked campaign is not idle");
-  assert.match(text, /⏸ red-base — Fix forward on the base, then `vetinari redrive`\./);
+  assert.match(text, /^ {2}⏸ red-base at wave 1 — Fix forward on the base, then `vetinari redrive`\.$/m);
   assert.doesNotMatch(text, /reply/i, "a red-base park is not resolved by a reply, so no reply advice appears");
 });
 
@@ -1178,11 +1177,13 @@ test("formatGatewayStatus names a conflict/crash hold from a parked member with 
       project: "vetinari",
       waves: [statusWave(0, "parked", [statusIssue({ status: "parked", reason: "conflict" })])],
       parked: [],
+      liveness: "dead",
     }),
   ]);
 
   assert.doesNotMatch(text, /nothing parked/i);
-  assert.match(text, /⏸ conflict — Resolve the conflict on the base, then `vetinari redrive`\./);
+  assert.match(text, /^ {2}⏸ conflict at wave 1 — Resolve the conflict on the base, then `vetinari redrive`\.$/m);
+  assert.match(text, /^ {2}holding: #1$/m);
   assert.doesNotMatch(text, /reply/i);
 });
 
@@ -1195,10 +1196,73 @@ test("formatGatewayStatus names a stopped campaign's move as a plain redrive, ne
         { index: 1, status: "parked", reason: "stopped", issues: [statusIssue({ status: "unstarted" })] },
       ],
       parked: [],
+      liveness: "dead",
     }),
   ]);
-  assert.match(text, /⏸ stopped — `vetinari redrive` to resume it\./);
+  assert.match(text, /^ {2}⏸ stopped at wave 2 — `vetinari redrive` to resume it\.$/m);
   assert.doesNotMatch(text, /vetinari run/);
+});
+
+const redBaseStatus = (over: Partial<CampaignStatus> = {}) =>
+  campaignStatus({
+    project: "vetinari",
+    waves: [{ index: 0, status: "parked", reason: "red-base", issues: [statusIssue({ status: "completed" })] }],
+    stopDetail: "merged base gated red\nnpm test: 3 failing",
+    ...over,
+  });
+
+test("formatGatewayStatus names a dead parked campaign's wave, holding issues and stop detail's first line (#709)", () => {
+  const text = formatGatewayStatus([redBaseStatus({ liveness: "dead" })]);
+  assert.match(text, /^ {2}⏸ red-base at wave 1 — Fix forward on the base, then `vetinari redrive`\.\n {2}merged base gated red$/m);
+  assert.doesNotMatch(text, /npm test: 3 failing/, "only the detail's first line");
+  assert.doesNotMatch(text, /holding:/, "a wave-level hold no member is parked on names no holding issue");
+  assert.doesNotMatch(text, /Nothing parked across these projects/);
+});
+
+test("formatGatewayStatus names the hold beside a listed parked record (#709)", () => {
+  const text = formatGatewayStatus([
+    campaignStatus({
+      waves: [statusWave(0, "parked", [statusIssue({ issueNumber: "640", status: "parked", reason: "question" })])],
+      parked: [parkedIssue({ issueNumber: "640", reason: "question" })],
+      liveness: "dead",
+    }),
+  ]);
+  assert.match(text, /^ {2}⏸ question at wave 1 — Answer it\.\n {2}holding: #640$/m);
+  assert.match(text, /⏸ #640 — question/, "the record is still listed");
+});
+
+test("formatGatewayStatus names a dead failed campaign's wave and each failure's cause, error line and move (#709)", () => {
+  const text = formatGatewayStatus([
+    campaignStatus({
+      project: "vetinari",
+      waves: [
+        statusWave(0, "failed", [
+          statusIssue({
+            issueNumber: "611",
+            status: "failed",
+            cause: "merge",
+            failedDetail: "Updating 1a2b..3c4d\nerror: Your local changes",
+          }),
+          statusIssue({ issueNumber: "612", status: "completed" }),
+        ]),
+      ],
+      liveness: "dead",
+    }),
+  ]);
+  assert.match(
+    text,
+    /^ {2}✖ failed at wave 1\n {2}#611 \(merge\): error: Your local changes — Fix the checkout, then `vetinari redrive`\.$/m,
+  );
+  assert.doesNotMatch(text, /nothing parked/i);
+});
+
+test("formatGatewayStatus has no stopped answer for a live campaign, or one with no liveness (#709)", () => {
+  for (const status of [redBaseStatus({ liveness: "live" }), redBaseStatus({ liveness: "unknown" }), redBaseStatus()]) {
+    const text = formatGatewayStatus([status]);
+    assert.doesNotMatch(text, /⏸ red-base/, String(status.liveness));
+    assert.doesNotMatch(text, /merged base gated red/);
+    assert.match(text, /^ {2}nothing parked$/m);
+  }
 });
 
 test("formatGatewayStatus advises replying only when an answerable park exists (#391)", () => {

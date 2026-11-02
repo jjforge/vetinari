@@ -6,6 +6,7 @@ import { type ResolvedConfig } from "./config.ts";
 import { hostLogger, type Logger } from "./log.ts";
 import { type ProjectPointer } from "./registry.ts";
 import { listParked, parkedDirOf, type ParkedRecord, type ParkReason } from "./state.ts";
+import type { FailureCause } from "./park-reasons.ts";
 import { projectHasLiveCampaign } from "./lease.ts";
 import { readEventLog, type OrchestratorEvent } from "./event-log.ts";
 import { campaignBaseGates, waveTimeSplit, type WaveTimeSplit } from "./report.ts";
@@ -54,6 +55,10 @@ export interface StatusIssue {
   status: DisplayStatus;
   /** why it is `parked`, when it is — selects the recovery affordance, not a word. */
   reason?: ParkReason;
+  /** why it is `failed`, when it is — the lifecycle's {@link FailureCause}. */
+  cause?: FailureCause;
+  /** the full `detail` of its latest `failed` event, when it has one. */
+  failedDetail?: string;
   /** the orthogonal membership axis — the badge the chip carries. Absent reads as a
    * plain `member` (the common case), so only a `grafted`/`pruned` chip sets it. */
   membership?: Membership;
@@ -138,6 +143,11 @@ export interface CampaignStatus {
   /** the campaign's merged-base gates — how many ran and their total seconds (#615's
    * {@link campaignBaseGates}). Absent on a hand-built status. */
   baseGates?: { count: number; seconds: number };
+  /** the liveness mode the campaign was read under (`dead` for an archived read). Absent on a
+   * hand-built status, where it reads as `unknown` — treated as live. */
+  liveness?: CampaignLiveness;
+  /** the `detail` of the current campaign's latest stop marker (`campaign-parked`/`-failed`). */
+  stopDetail?: string;
 }
 
 // Issue titles rarely change during a campaign, so we cache them for the process
@@ -181,7 +191,8 @@ const closedWaveTimeSplits = (events: OrchestratorEvent[]): Map<string, WaveTime
  */
 export function buildStatus(cfg: ResolvedConfig, opts: { liveness?: CampaignLiveness; archived?: boolean } = {}): CampaignStatus {
   const events = readEventLog(cfg);
-  const read = readCampaign(events, listParked(cfg), opts.archived ? "dead" : (opts.liveness ?? "unknown"));
+  const liveness: CampaignLiveness = opts.archived ? "dead" : (opts.liveness ?? "unknown");
+  const read = readCampaign(events, listParked(cfg), liveness);
   const { waves, layout, name, festiveOffset, details, titles, closedWaves } = read;
 
   const closedIssueNumbers = new Set([...closedWaves].flatMap((index) => waves[index] ?? []));
@@ -201,6 +212,8 @@ export function buildStatus(cfg: ResolvedConfig, opts: { liveness?: CampaignLive
         issueNumber,
         status: life.state,
         ...(life.reason ? { reason: life.reason } : {}),
+        ...(life.cause ? { cause: life.cause } : {}),
+        ...(life.state === "failed" && read.failedDetails.has(issueNumber) ? { failedDetail: read.failedDetails.get(issueNumber) } : {}),
         membership: issueMembership(read, issueNumber),
         ...(read.pendingGreen.has(issueNumber) ? { pendingGreen: true } : {}),
         ...(phase ? { phase } : {}),
@@ -264,6 +277,8 @@ export function buildStatus(cfg: ResolvedConfig, opts: { liveness?: CampaignLive
     inFlight: read.currentWave >= 0 ? [...(read.waves[read.currentWave] ?? [])] : [],
     stopPending: stopPending(events),
     baseGates: campaignBaseGates(events),
+    liveness,
+    ...(read.stopDetail !== undefined ? { stopDetail: read.stopDetail } : {}),
   };
 }
 

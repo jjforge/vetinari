@@ -52,6 +52,11 @@ export interface CampaignRead extends ReducedCampaign {
   record(id: string): ParkedRecord | undefined;
   /** the fold's outcome for the issue before the parked-record overlay. */
   loggedOutcome(id: string): string | undefined;
+  /** the `detail` of the current campaign's latest stop marker (`campaign-parked` or
+   * `campaign-failed` — never `campaign-done`), if it carries one. */
+  stopDetail?: string;
+  /** issue id → the full `detail` of its latest `failed` event in the current campaign. */
+  failedDetails: Map<string, string>;
 }
 
 /**
@@ -116,8 +121,26 @@ export function readCampaign(
       return byId.get(normalize(id));
     },
     loggedOutcome: (id) => logged.get(normalize(id)),
+    ...stopAndFailureDetails(events),
   };
 }
+
+/** The current campaign's latest stop-marker `detail` and each issue's latest `failed` detail. */
+const stopAndFailureDetails = (events: OrchestratorEvent[]): Pick<CampaignRead, "stopDetail" | "failedDetails"> => {
+  const start = events.findLastIndex((e) => e.event === "campaign-start" && Array.isArray(e.waves));
+  const current = start >= 0 ? events.slice(start) : events;
+  let stopDetail: string | undefined;
+  const failedDetails = new Map<string, string>();
+  for (const e of current) {
+    if (e.event === "campaign-parked" || e.event === "campaign-failed") stopDetail = e.detail;
+    else if (e.event === "failed" && e.taskId) {
+      const id = normalize(String(e.taskId));
+      if (typeof e.detail === "string") failedDetails.set(id, e.detail);
+      else failedDetails.delete(id);
+    }
+  }
+  return { ...(stopDetail !== undefined ? { stopDetail } : {}), failedDetails };
+};
 
 /** How a wave member enters its wave's drain — the glossary's **Admission**. */
 export interface Admission {

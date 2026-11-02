@@ -22,7 +22,9 @@ import {
   outboxDirOf,
   park,
   readParked,
+  scanParked,
   setParkedMessageId,
+  unreadableParkedRefusal,
   writeParkedRecord,
 } from "./state.ts";
 import { memoryLogger } from "./log.ts";
@@ -299,6 +301,39 @@ test("listParked skips an unparseable record and logs it as parked-record-unread
   assert.deepEqual(
     logger.events.map((e) => [e.event, (e as { file?: string }).file]),
     [["parked-record-unreadable", join(dir, "parked", "bad.json")]],
+  );
+});
+
+test("scanParked lists a torn record's task id as unreadable, keeps it out of records, and logs it", () => {
+  for (const content of TORN_RECORDS) {
+    const { dir, path } = tornRecordDir(content);
+    parkFixture(dir, "101");
+    const logger = memoryLogger();
+
+    const scan = scanParked(cfgFor(dir), logger);
+
+    assert.deepEqual(
+      scan.records.map((r) => r.taskId),
+      ["101"],
+      JSON.stringify(content),
+    );
+    assert.deepEqual(scan.unreadable, [{ taskId: "7", path }], JSON.stringify(content));
+    assert.deepEqual(
+      logger.events.map((e) => [e.event, (e as { file?: string }).file]),
+      [["parked-record-unreadable", path]],
+      JSON.stringify(content),
+    );
+  }
+});
+
+test("unreadableParkedRefusal is the Refusal a torn record's read throws", () => {
+  const { dir, path } = tornRecordDir("");
+  assertRefusesTornRecord(() => {
+    throw unreadableParkedRefusal(path, "7");
+  }, path);
+  assert.throws(
+    () => isAnswered(cfgFor(dir), "7"),
+    (e: unknown) => e instanceof Refusal && e.message === unreadableParkedRefusal(path, "7").message,
   );
 });
 

@@ -23,11 +23,11 @@ import {
   type ChildStart,
   type ChildVerdict,
 } from "./child-run.ts";
-import { clearParked, enqueueOutbound, hasParked, isAnswered, listParked, readParked, type ParkReason } from "./state.ts";
+import { clearParked, enqueueOutbound, hasParked, isAnswered, listParked, readParked, scanParked, type ParkReason } from "./state.ts";
+import { admissionOf, readCampaign } from "./campaign-read.ts";
 import { strandedByConflict, resumeIndex, type StrandedImpact } from "./prune.ts";
 import { normalize } from "./issue-id.ts";
 import { notice, type Notice } from "./notice.ts";
-import { PARK_REASON_FACTS } from "./park-reasons.ts";
 import { Refusal } from "./refusal.ts";
 import { gitRead } from "./git-read.ts";
 import { tgSend, tgWaitReply, type TgConn } from "./telegram.ts";
@@ -713,77 +713,6 @@ const defaultCampaignDeps: CampaignDeps = {
 };
 
 /**
- * The redrive reconciliation of the resume wave (design §7): classify each member of
- * the first not-fully-completed wave into work to spawn versus outcomes already decided
- * by the log, so re-entering a parked wave lands its banked work rather than redoing it.
- *
- * Per member (its status as `reduceCampaign` reconstructs it):
- * - `completed` (merged) or a **pending green** (green but not yet merged — an answered park
- *   that went green outside its wave, a resolved conflict) → a `green`: handed to integration,
- *   which lands a still-unmerged green and skips an already-merged one — never a respawn
- *   (integration is idempotent, `merge.ts`). A pending green reads `running` in the reducer
- *   (design §2.2), so `pendingGreen` — not the status word — is what marks banked-but-unmerged
- *   work apart from a genuinely in-flight/crashed `running` member.
- * - `parked` → re-run when its record is answered (the answer delivered into it — the child
- *   consumes and clears it) OR gone (a crash left no record), else a `parked` outcome that
- *   leaves the member unspawned and re-parks the wave — the un-answered park holds it (design
- *   §5 step 3, §7). A `crash` (§7) is the recordless shape — reconciled to `parked{crash}`. A
- *   live redrive reads the same crashed member as `running` (the process is now alive), which
- *   the `else` below also re-runs; either way a crash re-runs, never left parked.
- * - `failed` → re-run only under `override` (the operator's explicit choice); otherwise
- *   an `error(...)` outcome that stops the campaign as failed again (design §7).
- * - anything else (`running`/`unstarted`/grafted) → run.
- *
- * A crashed member (a recordless park or a `running` member the process left behind) is *resumed*
- * on its recorded session rather than re-run fresh when `resumeSessionFor(id)` yields one — the
- * caller returns a session id only for a resumable provider whose branch carries committed work
- * (design §7's "else resume the session"); no commits, or a non-resumable provider, yields none
- * and the member runs fresh. The resolver is consulted only on the crash/unstarted spawn paths,
- * never on an answered park (its record carries the answer) or a `--override` re-run of a failed
- * member (an explicit fresh re-run). The chosen session id rides out in `resume`, keyed by member.
- *
- * Pure over the outcome map + a parked-record predicate + the session resolver, so the
- * reconciliation is unit-testable and, fed back through the wave's ordinary resolve logic, needs
- * no new park/fail/merge paths. `pre` is keyed exactly as `queue` reports an outcome.
- */
-export function reconcileResumeWave(
-  members: string[],
-  outcomes: ReadonlyMap<string, string>,
-  parkHoldsWave: (id: string) => boolean,
-  override: boolean,
-  pendingGreen: ReadonlySet<string> = new Set(),
-  resumeSessionFor: (id: string) => string | undefined = () => undefined,
-): { toRun: string[]; pre: Record<string, string>; resume: Record<string, string> } {
-  const toRun: string[] = [];
-  const pre: Record<string, string> = {};
-  const resume: Record<string, string> = {};
-  // Spawn `id`, resuming its crashed session when the resolver yields one (design §7).
-  const run = (id: string) => {
-    toRun.push(id);
-    const sid = resumeSessionFor(id);
-    if (sid) resume[id] = sid;
-  };
-  for (const id of members) {
-    const status = outcomes.get(id) ?? "unstarted";
-    // Banked green — merged (`completed`) or green-but-unmerged (`pendingGreen`, which reads
-    // `running`, design §2.2) — is handed to integration, never re-run. `pendingGreen` is
-    // checked explicitly so a genuinely in-flight/crashed `running` member still re-runs below.
-    if (status === "completed" || pendingGreen.has(id)) pre[id] = "green";
-    else if (status === "failed") {
-      // A `--override` re-run of a failed member is an explicit fresh re-run — never a resume.
-      if (override) toRun.push(id);
-      else pre[id] = "error(failed on a prior run — prune it or redrive with --override)";
-    } else if (status === "parked") {
-      // An un-answered on-disk record holds the wave; an answered one (consumed by the child) or
-      // a recordless crash re-runs — the crash resuming its session when the resolver yields one.
-      if (parkHoldsWave(id)) pre[id] = "parked";
-      else run(id);
-    } else run(id);
-  }
-  return { toRun, pre, resume };
-}
-
-/**
  * Drain each wave, then merge its greens into the base, re-verify the merged
  * base, clean up the merged branches/worktrees, and only then start the next
  * wave — the manual merge→test→next-queue chain, automated.
@@ -807,8 +736,8 @@ export function reconcileResumeWave(
  * `opts.resume` continues a *paused* campaign on the current base rather than starting a
  * fresh one (ADR 0013): it reconstructs the existing plan from the event log (no new
  * `campaign-start`, no re-resolved titles), resumes at the first wave that did not close
- * (`resumeIndex`), and reconciles that wave before running it (design §7,
- * `reconcileResumeWave`) — landing a green-but-unmerged member without a rerun, re-running
+ * (`resumeIndex`), and reconciles that wave before running it (design §7, each member's
+ * `admissionOf`) — landing a green-but-unmerged member without a rerun, re-running
  * an answered park (its record gone), re-parking one whose record remains, and stopping as
  * failed again on a failed member unless `opts.override` re-runs it. Every later wave runs
  * fresh. The supplied `waves`/`name` are ignored under resume; the plan comes from the
@@ -1156,36 +1085,28 @@ async function drainCampaignWave(
     s.reconcileResume = false;
     regateUngated = reduced.ungatedMerge;
     regate = (reduced.redBase.size > 0 && reduced.parkedWave === s.index) || regateUngated;
-    // A crashed member is resumed on its recorded session rather than re-run fresh only when the
-    // provider keeps a durable session AND its branch carries committed work (design §7's "else
-    // resume the session"); no commits, non-resumable, or an answered park (which re-runs via its
-    // own record) → no session, so the member runs fresh.
+    // One read of the campaign decides each member's admission (design §7): a banked green lands
+    // without a rerun, a held park re-parks the wave, a refused (failed) member stops the campaign
+    // as failed again unless `--override` re-runs it fresh, and a crash with committed work on a
+    // resumable provider resumes its session. A torn parked record refuses here, before any spawn.
+    const scan = scanParked(cfg);
+    const read = readCampaign(readEventLog(cfg), scan.records, "live", scan.unreadable);
     const { resumable } = agentSelectionFor(cfg);
     const branchHasCommitsFor = deps.branchHasCommits ?? branchHasCommits;
-    const resumeSessionFor = (id: string): string | undefined => {
-      if (!resumable || hasParked(cfg, id)) return undefined;
-      const sid = reduced.sessions.get(id);
-      if (!sid) return undefined;
-      return branchHasCommitsFor(cfg, id) ? sid : undefined;
-    };
-    const stoppedIds = new Set(
-      listParked(cfg)
-        .filter((r) => PARK_REASON_FACTS[r.reason]?.asksNothing)
-        .map((r) => normalize(r.taskId)),
-    );
-    const { toRun, pre, resume } = reconcileResumeWave(
-      tasks,
-      reduced.outcomes,
-      // A park holds the wave only while its record is present AND un-answered; an answered
-      // record re-runs (the child consumes the answer), and a recordless park (a crash) re-runs
-      // too — design §5 step 3, §7. A `stopped` record (an operator stop, #403) never holds the
-      // wave: the member re-runs, and the child consumes the record, resuming when it can (#431).
-      // An `outdated-agent` record (#444) re-runs alike: a redrive after `vetinari build` retries it.
-      (id) => hasParked(cfg, id) && !isAnswered(cfg, id) && !stoppedIds.has(normalize(id)),
-      !!opts.override,
-      reduced.pendingGreen,
-      resumeSessionFor,
-    );
+    const toRun: string[] = [];
+    const pre: Record<string, string> = {};
+    const resume: Record<string, string> = {};
+    for (const id of tasks) {
+      const admission = admissionOf(read, id, { resumable, branchHasCommits: (taskId) => branchHasCommitsFor(cfg, taskId) });
+      if (admission.kind === "banked") pre[id] = "green";
+      else if (admission.kind === "held") pre[id] = "parked";
+      else if (admission.kind === "refused" && !opts.override)
+        pre[id] = "error(failed on a prior run — prune it or redrive with --override)";
+      else {
+        toRun.push(id);
+        if (admission.session) resume[id] = admission.session;
+      }
+    }
     const ran = toRun.length
       ? await stop.drain(() => queue(cfg, toRun, host, s.titles, deps.spawnRun, reporter, resume, stop.stoppingNow))
       : {};

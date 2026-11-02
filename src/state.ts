@@ -140,14 +140,20 @@ function readParkedRecordFile(parkedDir: string, taskId: string): ParkedRecord {
   } catch {
     rec = undefined;
   }
-  if (typeof rec !== "object" || rec === null || Array.isArray(rec)) {
-    throw new Refusal(
-      `parked record ${path} is unreadable — probably a write torn by a crash or power loss. ` +
-        `Delete it, then run \`vetinari redrive\` (a campaign) or \`vetinari run ${taskId}\` (a standalone run) to re-run the task.`,
-    );
-  }
+  if (!isParkedRecordShape(rec)) throw unreadableParkedRefusal(path, taskId);
   return rec as ParkedRecord;
 }
+
+/** Whether a parsed parked file is an object — anything else can only be a torn write. */
+const isParkedRecordShape = (rec: unknown) => typeof rec === "object" && rec !== null && !Array.isArray(rec);
+
+/** The `Refusal` a torn parked record throws, naming the file and the recovery — one message for
+ * `readParkedRecordFile` and the campaign read's `record(id)` alike. */
+export const unreadableParkedRefusal = (path: string, taskId: string) =>
+  new Refusal(
+    `parked record ${path} is unreadable — probably a write torn by a crash or power loss. ` +
+      `Delete it, then run \`vetinari redrive\` (a campaign) or \`vetinari run ${taskId}\` (a standalone run) to re-run the task.`,
+  );
 
 /**
  * The parked record for a task. Resuming a session needs its `sessionId`, so by
@@ -215,6 +221,45 @@ export const clearParkedForTasks = (cfg: ResolvedConfig, taskIds: string[]) => c
 export function listParked(cfg: ResolvedConfig, logger: Logger = hostLogger()): ParkedRecord[] {
   mkdirSync(cfg.parkedDir, { recursive: true });
   return listParkedIn(cfg.parkedDir, logger);
+}
+
+/** A torn parked file: the task id its name gives, and its path for the refusal to name. */
+export interface UnreadableParked {
+  taskId: string;
+  path: string;
+}
+
+/**
+ * Every parked record, plus the task ids of the torn ones — the files `readParkedRecordFile` would
+ * refuse (JSON that will not parse, or is not an object), each logged `parked-record-unreadable`.
+ * A torn file has no readable `taskId`, so its id comes from its `<taskId>.json` name; its path rides
+ * along so the refusal can name the file. The campaign
+ * loop reads through this rather than `listParked`, so a torn record stays loud where the loop
+ * reads its contents instead of reading as absent.
+ */
+export function scanParked(
+  cfg: ResolvedConfig,
+  logger: Logger = hostLogger(),
+): { records: ParkedRecord[]; unreadable: UnreadableParked[] } {
+  mkdirSync(cfg.parkedDir, { recursive: true });
+  const records: ParkedRecord[] = [];
+  const unreadable: UnreadableParked[] = [];
+  for (const f of readdirSync(cfg.parkedDir).filter((f) => f.endsWith(".json"))) {
+    const file = join(cfg.parkedDir, f);
+    let rec: unknown;
+    let error = "not an object";
+    try {
+      rec = JSON.parse(readFileSync(file, "utf8"));
+    } catch (e) {
+      error = String(e);
+    }
+    if (isParkedRecordShape(rec)) records.push(rec as ParkedRecord);
+    else {
+      unreadable.push({ taskId: f.slice(0, -".json".length), path: file });
+      logger.log("parked-record-unreadable", { file, error });
+    }
+  }
+  return { records, unreadable };
 }
 
 /**

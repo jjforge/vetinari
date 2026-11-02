@@ -48,9 +48,15 @@ Within a milestone each bold section label appears at most once.
 - [user] When a wave fails, the Telegram notice and the terminal stop line now name each failed issue's failure cause (`run` or `merge`), the notice shows the line worth reading from why it failed, and the recover line gives each issue its cause's move — a green whose merge failed on a dirty checkout now says to fix the checkout, then `vetinari redrive`, instead of a fix-forward-or-prune move that does not apply (#707).
 - [user] `vetinari parked` and Telegram's `/status` now say when a campaign has stopped, for parked and failed campaigns alike: a parked one names its reason, the wave that holds it (numbered as the dashboard numbers it, a pruned wave included), the move that resumes it, the issues holding it and the first line of the stop's detail; a failed one lists each failed issue with its failure cause, its error line and its move. The answer shows beside any listed parked record, and only once no campaign process is running — a live campaign reads `nothing parked` until it stops (#709).
 - [user] The project page now says when a campaign is stopped: one line at the top names the held wave, why it stopped, and the move that resumes it — a park's reason, holding issues and detail, or each failed issue's cause, error line and move — with each issue linking to its sheet (#710).
+- [ops] A parked record holding JSON that isn't an object (`null`, a number, an array) is now skipped and logged `parked-record-unreadable`, rather than crashing the dashboard, `tidy` or the CLI (#716).
+- [user] `vetinari host log -n 0` now prints no lines rather than the whole host log (so it says `no host log yet`), and `host log --tail -n 0` prints no backlog before following fresh lines (#717).
 
 **Architecture:**
 - [internal] `campaignHold` (`src/park-reasons.ts`) is one pure answer to whether a campaign is stopped, why, and what next: the held wave and its 1-based number, `parked` with its reason by precedence (the wave's own, else the first parked member's), its holding issues, campaign move and stop detail, or `failed` with each failed issue's cause, detail line and move. No surface reads it yet; `vetinari parked`, `/status` and the project page move onto it in follow-ups (#706).
+
+**Documentation:**
+- [user] The `redrive` help no longer says an answered park's record is gone: an answered park re-runs consuming the answer in its record, and a park whose record was lost in a crash re-runs resuming its recorded session where it can (#720).
+- [user] The exit-code reference now says code `1` covers a merge failure too — a green that could not be merged — not only a run the agent could not make green (#720).
 
 ### Collected changes — November 1, 2026
 

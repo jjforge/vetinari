@@ -123,8 +123,8 @@ export interface ReducedCampaign {
    * pruned issue still shows as a chip in the wave it left. `waves` is the pruned,
    * loop-facing plan; `layout` is display-facing and never loses a member. */
   layout: string[][];
-  /** the issues a prune actually dropped from the plan (parked/unstarted members),
-   * in log order — rendered `pruned` (ADR 0007). A superset key over `outcomes`,
+  /** the issues a prune actually dropped from the plan (parked/unstarted members)
+   * — rendered `pruned` (ADR 0007). A superset key over `outcomes`,
    * which stays `IssueStatus`; pruned is a render overlay, not a stored status. */
   pruned: Set<string>;
   /** the issues a graft added to the running campaign that are still unstarted —
@@ -134,7 +134,7 @@ export interface ReducedCampaign {
    * while waiting in a later wave. Both live and archived runs see it. */
   grafted: Set<string>;
   /** the issues a merge conflict held out of integration (ADR 0013), folded from the
-   * `parked{conflict}` events in log order and cleared once the issue re-merges. It drives
+   * `parked{conflict}` events and cleared once the issue re-merges. It drives
    * the lifecycle: a held issue passed its own gate (`outcomes` holds `completed`) but
    * `issueLifecycle` reads it as `parked` with reason `conflict` until it re-merges (ADR 0019). */
   conflictParked: Set<string>;
@@ -224,6 +224,59 @@ const liveLayoutWaves = (layout: string[][], pruned: Set<string>): number[] =>
 const ANSWER_SETTLING_EVENTS: ReadonlySet<string> = new Set(["spawn", "parked", "failed", "green", "merged"]);
 
 /**
+ * One issue's state while the fold runs (ADR 0019): everything the fold tracks per issue, so an
+ * event handler updates the issue's one record rather than several parallel maps. `outcome` is
+ * absent until the issue has one, which is not the same as `unstarted` (a re-graft clears it). The
+ * `ReducedCampaign` per-issue maps and sets are derived from these records once, at the end
+ * ({@link issueFieldsOf}). The wave-level holds (`redBase`, `stopped`) are plan facts, not flags here.
+ */
+interface IssueRecord {
+  outcome?: IssueStatus;
+  parkReason?: ParkReason;
+  detail?: string;
+  sessionId?: string;
+  title?: string;
+  mergedAt?: string;
+  pendingGreen: boolean;
+  answered: boolean;
+  conflictParked: boolean;
+  /** its wave has had a `wave-start` (or closed) since it last joined the plan (#635) */
+  started: boolean;
+  pruned: boolean;
+  grafted: boolean;
+}
+
+/** The ids whose record satisfies `flag`. */
+const idsWhere = (records: Map<string, IssueRecord>, flag: (r: IssueRecord) => boolean): Set<string> =>
+  new Set([...records].filter(([, r]) => flag(r)).map(([id]) => id));
+
+/** id → `pick`'s value for every record where it is set. */
+function valuesOf<V>(records: Map<string, IssueRecord>, pick: (r: IssueRecord) => V | undefined): Map<string, V> {
+  const values = new Map<string, V>();
+  for (const [id, r] of records) {
+    const value = pick(r);
+    if (value !== undefined) values.set(id, value);
+  }
+  return values;
+}
+
+/** The `ReducedCampaign` per-issue fields, derived from the folded records. `grafted` is transient
+ * (ADR 0014): an id reads `grafted` only while it has no outcome, and becomes `running` on pickup. */
+const issueFieldsOf = (records: Map<string, IssueRecord>) => ({
+  pruned: idsWhere(records, (r) => r.pruned),
+  grafted: idsWhere(records, (r) => r.grafted && r.outcome === undefined),
+  conflictParked: idsWhere(records, (r) => r.conflictParked),
+  outcomes: valuesOf(records, (r) => r.outcome),
+  sessions: valuesOf(records, (r) => r.sessionId),
+  pendingGreen: idsWhere(records, (r) => r.pendingGreen),
+  answered: idsWhere(records, (r) => r.answered),
+  details: valuesOf(records, (r) => r.detail),
+  titles: valuesOf(records, (r) => r.title),
+  mergedAt: valuesOf(records, (r) => r.mergedAt),
+  parkReasons: valuesOf(records, (r) => r.parkReason),
+});
+
+/**
  * Reduce a project's event log to its current campaign's plan — pure, no I/O.
  * Only the latest `campaign-start` and everything after it is folded (a fresh
  * campaign supersedes an earlier one in the same log); the plan (the waves) comes
@@ -240,22 +293,13 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
   const latestCampaignIndex = events.findLastIndex((e) => e.event === "campaign-start" && Array.isArray(e.waves));
   const relevant = latestCampaignIndex >= 0 ? events.slice(latestCampaignIndex) : events;
 
+  // Plan-level facts: the waves and their display layout, the run's name, wave positions and the
+  // wave-level holds. Everything per issue lives in its record.
   let waves: string[][] = [];
   let layout: string[][] = [];
-  const pruned = new Set<string>();
-  const grafted = new Set<string>();
-  const conflictParked = new Set<string>();
   let name: string | undefined;
   let festiveOffset: number | undefined;
-  const outcomes = new Map<string, IssueStatus>();
-  const sessions = new Map<string, string>();
-  const pendingGreen = new Set<string>();
-  const answered = new Set<string>();
-  const details = new Map<string, string>();
-  const titles = new Map<string, string>();
-  const mergedAt = new Map<string, string>();
   const closedWaves = new Set<number>();
-  const parkReasons = new Map<string, ParkReason>();
   const anomalies: string[] = [];
   let redBase = new Set<string>();
   let stopped = new Set<string>();
@@ -265,11 +309,21 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
   // set, so it cannot tell a parked wave from one a redrive re-entered (#651).
   let parkedSinceWaveStart = false;
   const inFlightWave = () => (currentWave >= 0 && !parkedSinceWaveStart ? currentWave : -1);
-  // The members whose wave has had a `wave-start` (or closed). Started is tracked by member, not
-  // by wave position: a prune that empties a wave drops it and shifts every later wave down, so a
-  // recorded index would land on the next, unstarted wave. `startedCount` counts on the current plan.
-  let startedMembers = new Set<string>();
-  const startedCount = () => waves.findLastIndex((wave) => wave.some((id) => startedMembers.has(id))) + 1;
+
+  const records = new Map<string, IssueRecord>();
+  const issue = (id: string): IssueRecord => {
+    let record = records.get(id);
+    if (!record) {
+      record = { pendingGreen: false, answered: false, conflictParked: false, started: false, pruned: false, grafted: false };
+      records.set(id, record);
+    }
+    return record;
+  };
+  const isPruned = (id: string) => records.get(id)?.pruned === true;
+  // Started is tracked by member, not by wave position: a prune that empties a wave drops it and
+  // shifts every later wave down, so a recorded index would land on the next, unstarted wave.
+  // `startedCount` counts on the current plan.
+  const startedCount = () => waves.findLastIndex((wave) => wave.some((id) => records.get(id)?.started)) + 1;
 
   for (const e of relevant) {
     // Any start event may carry an id→title map (`campaign` writes it on
@@ -277,28 +331,28 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
     // the plan carries a name for every issue a title was resolved for.
     if ("titles" in e && e.titles && typeof e.titles === "object") {
       for (const [id, title] of Object.entries(e.titles)) {
-        if (typeof title === "string" && title.trim()) titles.set(normalize(id), title.trim());
+        if (typeof title === "string" && title.trim()) issue(normalize(id)).title = title.trim();
       }
     }
     // Remember the latest durable session id an event carried for a member (`turn`, `parked`),
     // so a crash redrive can resume that session on the existing branch (design §7).
-    if ("sessionId" in e && e.sessionId && e.taskId) sessions.set(normalize(String(e.taskId)), String(e.sessionId));
+    if ("sessionId" in e && e.sessionId && e.taskId) issue(normalize(String(e.taskId))).sessionId = String(e.sessionId);
     // An answer awaits its re-admit until the issue's next lifecycle event (the re-admit's `spawn`).
-    if (ANSWER_SETTLING_EVENTS.has(e.event) && "taskId" in e && e.taskId) answered.delete(normalize(String(e.taskId)));
+    if (ANSWER_SETTLING_EVENTS.has(e.event) && "taskId" in e && e.taskId) issue(normalize(String(e.taskId))).answered = false;
     if (e.event === "campaign-start" && Array.isArray(e.waves)) {
       waves = e.waves.map((wave: unknown[]) => wave.map(String).map(normalize));
       layout = waves.map((wave) => [...wave]);
       name = typeof e.name === "string" && e.name.trim() ? e.name : undefined;
       festiveOffset = festiveOffsetFor(typeof e.ts === "string" ? e.ts : undefined);
       currentWave = -1;
-      startedMembers = new Set();
+      for (const record of records.values()) record.started = false;
     } else if (e.event === "wave-start" && Number.isInteger(e.index)) {
       currentWave = e.index;
       parkedSinceWaveStart = false;
       // An older log's `wave-start` (the legacy `campaign-batch` rename) names no tasks: read the
       // wave's members off the plan as it stands here instead.
       const tasks: unknown[] = Array.isArray(e.tasks) ? e.tasks : (waves[e.index] ?? []);
-      for (const id of tasks) startedMembers.add(normalize(String(id)));
+      for (const id of tasks) issue(normalize(String(id))).started = true;
       // A wave-start after an operator stop is the redrive picking the campaign back up.
       stopped = new Set();
     } else if (e.event === "spawn" && e.taskId) {
@@ -310,78 +364,82 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
       // A `completed` (merged) member is terminal (§2.2): a spawn for it is a stale second process,
       // ignored as an anomaly.
       const taskId = normalize(String(e.taskId));
-      const prev = outcomes.get(taskId) ?? "unstarted";
+      const record = issue(taskId);
+      const prev = record.outcome ?? "unstarted";
       if (prev === "completed") {
         anomalies.push(`spawn for already-merged ${taskId} ignored (completed is terminal)`);
         continue;
       }
       if (prev === "unstarted" || prev === "parked" || prev === "failed") {
-        outcomes.set(taskId, "running");
-        parkReasons.delete(taskId);
+        record.outcome = "running";
+        record.parkReason = undefined;
       }
-      details.set(taskId, `Running in an agent slot (${e.running ?? "?"} active, ${e.left ?? "?"} waiting)`);
+      record.detail = `Running in an agent slot (${e.running ?? "?"} active, ${e.left ?? "?"} waiting)`;
     } else if (e.event === "turn" && e.taskId) {
-      details.set(normalize(String(e.taskId)), `Agent turn ${e.turn ?? "?"} finished; waiting for verification/redrive`);
+      issue(normalize(String(e.taskId))).detail = `Agent turn ${e.turn ?? "?"} finished; waiting for verification/redrive`;
     } else if (e.event === "green" && e.taskId) {
       // A green banks nothing on the base yet (design §2.2): the issue is `running` with a
       // pending green, not `completed` — the word for banked work is reserved for `merged`.
       // No `mergedAt` stamp, so it never counts toward "merged today" until it merges.
-      const taskId = normalize(String(e.taskId));
-      outcomes.set(taskId, "running");
-      pendingGreen.add(taskId);
-      details.set(taskId, e.branch ? `Green on ${e.branch} — pending merge onto the base` : "Green — pending merge onto the base");
+      const record = issue(normalize(String(e.taskId)));
+      record.outcome = "running";
+      record.pendingGreen = true;
+      record.detail = e.branch ? `Green on ${e.branch} — pending merge onto the base` : "Green — pending merge onto the base";
     } else if (e.event === "re-admit" && e.taskId) {
       // A green whose merge collided is re-admitted for one retry by its own agent (design §6): it
       // holds a slot again, so it is no longer a pending green and the live tail follows it.
-      const taskId = normalize(String(e.taskId));
-      pendingGreen.delete(taskId);
-      details.set(taskId, e.gate ? `Retrying a failed check — ${e.gate}` : `Retrying a merge conflict — ${(e.paths ?? []).join(", ")}`);
+      const record = issue(normalize(String(e.taskId)));
+      record.pendingGreen = false;
+      record.detail = e.gate ? `Retrying a failed check — ${e.gate}` : `Retrying a merge conflict — ${(e.paths ?? []).join(", ")}`;
     } else if (e.event === "merged" && e.taskId) {
       // The integrator landed this green on the base (design §2.1). Completion, and the
       // resolution of any earlier conflict hold or red-base hold on the same id.
       const taskId = normalize(String(e.taskId));
-      outcomes.set(taskId, "completed");
-      pendingGreen.delete(taskId);
+      const record = issue(taskId);
+      record.outcome = "completed";
+      record.pendingGreen = false;
       redBase.delete(taskId);
-      conflictParked.delete(taskId);
-      details.set(taskId, "Merged into base");
-      if (e.ts && !mergedAt.has(taskId)) mergedAt.set(taskId, String(e.ts));
+      record.conflictParked = false;
+      record.detail = "Merged into base";
+      if (e.ts && record.mergedAt === undefined) record.mergedAt = String(e.ts);
     } else if (e.event === "parked" && e.taskId) {
       const taskId = normalize(String(e.taskId));
+      const record = issue(taskId);
       // `completed` (merged) is terminal (design §2.2): a `parked` for an already-merged issue is
       // a stale second process, ignored as an anomaly — it must never flip a merged card to parked.
-      if (outcomes.get(taskId) === "completed") {
+      if (record.outcome === "completed") {
         anomalies.push(`parked for already-merged ${taskId} ignored (completed is terminal)`);
         continue;
       }
       const reason = parkReasonFromEvent(typeof e.reason === "string" ? e.reason : undefined);
       if (reason === "conflict") {
         // A merge conflict pulled this green from integration (design §2.3). Overlay it
-        // like `pruned` — the issue's own outcome stays `completed` (it passed its gate),
-        // so the set is what makes the chip read `parked{conflict}` until it re-merges.
-        conflictParked.add(taskId);
-        details.set(taskId, "Parked on a merge conflict — resolve the conflict");
+        // like `pruned` — the issue's own outcome stays as its green left it, so the flag
+        // is what makes the chip read `parked{conflict}` until it re-merges.
+        record.conflictParked = true;
+        record.detail = "Parked on a merge conflict — resolve the conflict";
       } else {
-        outcomes.set(taskId, "parked");
-        parkReasons.set(taskId, reason);
-        details.set(taskId, `Parked: ${e.detail ?? reason}`);
+        record.outcome = "parked";
+        record.parkReason = reason;
+        record.detail = `Parked: ${e.detail ?? reason}`;
       }
     } else if (e.event === "answered" && e.taskId) {
-      const taskId = normalize(String(e.taskId));
-      if (outcomes.get(taskId) === "parked") answered.add(taskId);
+      const record = issue(normalize(String(e.taskId)));
+      if (record.outcome === "parked") record.answered = true;
     } else if (e.event === "failed" && e.taskId) {
       // A member the agent could not make green (design §2.1, §5 step 5): a terminal failure
       // that holds its wave — the wave lands no `wave-done`, so it stays out of `closedWaves`
       // and folds to `failed` (failure outranks parked, ADR 0019).
       const taskId = normalize(String(e.taskId));
+      const record = issue(taskId);
       // `completed` (merged) is terminal (design §2.2): a `failed` for an already-merged issue is
       // a stale second process, ignored as an anomaly rather than flipping a merged card to failed.
-      if (outcomes.get(taskId) === "completed") {
+      if (record.outcome === "completed") {
         anomalies.push(`failed for already-merged ${taskId} ignored (completed is terminal)`);
         continue;
       }
-      outcomes.set(taskId, "failed");
-      if (!details.has(taskId)) details.set(taskId, "Failed — the agent could not make it green");
+      record.outcome = "failed";
+      record.detail ??= "Failed — the agent could not make it green";
     } else if (e.event === "campaign-parked") {
       // The campaign paused at a wave boundary (design §2.1): a red merged base, an unresolved
       // issue park (question/stalled), or a merge conflict. No `wave-done` follows to close the
@@ -398,29 +456,31 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
       // wave, whose members would otherwise fold to `unstarted` and the campaign to idle.
       stopped = e.reason === "stopped" ? new Set(waves[parkedWave] ?? []) : new Set();
     } else if (e.event === "wave-done" && Number.isInteger(e.index)) {
-      for (const id of waves[e.index] ?? []) startedMembers.add(id);
+      for (const id of waves[e.index] ?? []) issue(id).started = true;
       for (const taskId of e.merged ?? []) {
         const issueNumber = normalize(String(taskId));
-        outcomes.set(issueNumber, "completed");
-        pendingGreen.delete(issueNumber);
+        const record = issue(issueNumber);
+        record.outcome = "completed";
+        record.pendingGreen = false;
         // A clean re-merge resolves an earlier conflict hold or a red-base hold, so the chip
         // reads completed — and its stale "resolve the conflict" detail becomes the merge line.
         redBase.delete(issueNumber);
-        if (conflictParked.delete(issueNumber)) details.set(issueNumber, "Merged into base");
-        if (!details.has(issueNumber)) details.set(issueNumber, "Merged into base");
-        if (e.ts && !mergedAt.has(issueNumber)) mergedAt.set(issueNumber, String(e.ts));
+        if (record.conflictParked) record.detail = "Merged into base";
+        record.conflictParked = false;
+        record.detail ??= "Merged into base";
+        if (e.ts && record.mergedAt === undefined) record.mergedAt = String(e.ts);
       }
       // A wave-done closes the wave only when it holds no conflict-parked member (design §7): a
       // conflict-parked green is unresolved work, so its wave stays out of `closedWaves` and a
       // redrive re-enters it (`resumeIndex` reads the first wave absent from `closedWaves`).
-      if (!(waves[e.index] ?? []).some((m) => conflictParked.has(normalize(m)))) {
+      if (!(waves[e.index] ?? []).some((m) => records.get(normalize(m))?.conflictParked)) {
         closedWaves.add(e.index);
         currentWave = -1;
       }
     } else if (e.event === "prune" && Array.isArray(e.removed)) {
       // Prune the running campaign at the point the prune was issued: banked and
       // in-flight members stay, only parked/unstarted ones leave (ADR 0005).
-      // Folding it in log order means `outcomes` already reflects the state the
+      // Folding it in log order means the records already reflect the state the
       // prune saw, so the same rule replays deterministically. The dropped members
       // are remembered (not just removed) so the display can render them `pruned`
       // in the wave they left, while `waves` stays the pruned loop-facing plan.
@@ -429,30 +489,37 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
       // A manual prune carries `dropTarget`: its conflict-parked target leaves too (ADR 0005). An
       // auto-prune's or older log's unmarked event keeps it, still holding its wave (ADR 0013).
       const dropTarget = e.dropTarget === true ? normalize(String(e.target)) : undefined;
-      const applied = applyPrune({ waves, outcomes, conflictParked }, e.removed.map(String), {
-        keepInFlight: e.keepInFlight === true ? inFlightWave() : -1,
-        dropTarget,
-      });
+      const applied = applyPrune(
+        {
+          waves,
+          outcomes: valuesOf(records, (r) => r.outcome),
+          conflictParked: idsWhere(records, (r) => r.conflictParked),
+        },
+        e.removed.map(String),
+        { keepInFlight: e.keepInFlight === true ? inFlightWave() : -1, dropTarget },
+      );
       for (const id of applied.dropped) {
+        const record = issue(id);
         // A dropped conflict-parked or failed target reads as a pruned member that never started:
         // its pending green is gone, so a redrive neither re-integrates nor crash-folds it, and its
         // conflict or failure no longer holds the wave.
-        if (id === dropTarget && (conflictParked.delete(id) || outcomes.get(id) === "failed")) {
-          pendingGreen.delete(id);
-          outcomes.delete(id);
+        if (id === dropTarget && (record.conflictParked || record.outcome === "failed")) {
+          record.conflictParked = false;
+          record.pendingGreen = false;
+          record.outcome = undefined;
         }
-        pruned.add(id);
-        answered.delete(id);
+        record.pruned = true;
+        record.answered = false;
         // A pruned member is out of the plan; if it is grafted back, its new wave has had no
         // `wave-start`, so it must not count as started there (#635).
-        startedMembers.delete(id);
-        details.set(id, "Pruned out of the campaign");
+        record.started = false;
+        record.detail = "Pruned out of the campaign";
       }
       waves = applied.remaining;
     } else if (e.event === "graft" && Array.isArray(e.ids)) {
       // Extend the running campaign at the point the graft was issued: the in-flight
       // and banked waves are pinned, the added issues stable-insert into later waves
-      // (ADR 0014). Folding in log order means `outcomes`/`currentWave` reflect the
+      // (ADR 0014). Folding in log order means the records/`currentWave` reflect the
       // state the graft saw, so the same placement replays deterministically. Mirror
       // the pruned `waves` change into the display `layout` so a grafted issue shows
       // as a chip in the wave it joined, and mark it `grafted` while it stays unstarted.
@@ -461,7 +528,7 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
       // The `fileOverlap: "allow"` marker (ADR 0025) passes through, so an allow-mode graft
       // replays by dependencies alone; an unmarked one replays file-disjointly, as it always has.
       const applied = applyGraft(
-        { waves, outcomes, currentWave },
+        { waves, outcomes: valuesOf(records, (r) => r.outcome), currentWave },
         {
           ids: e.ids.map(String),
           blockedBy: e.blockedBy ?? {},
@@ -474,20 +541,28 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
       // A graft of an id a prune dropped brings it back unstarted (#662): its prune mark and its
       // leftover `parked` outcome leave, and its chip moves out of the display wave it left
       // (dropping that wave if it empties) — before `survivors`, so the old wave is not counted live.
-      const regrafted = new Set(applied.grafted.filter((id) => pruned.delete(id)));
-      for (const id of regrafted) outcomes.delete(id);
+      const regrafted = new Set(applied.grafted.filter(isPruned));
+      for (const id of regrafted) {
+        const record = issue(id);
+        record.pruned = false;
+        record.outcome = undefined;
+      }
       if (regrafted.size) {
         layout = layout.flatMap((wave) => {
           const kept = wave.filter((id) => !regrafted.has(id));
           return kept.length || kept.length === wave.length ? [kept] : [];
         });
       }
-      const survivors = liveLayoutWaves(layout, pruned);
+      const survivors = liveLayoutWaves(
+        layout,
+        idsWhere(records, (r) => r.pruned),
+      );
       const layoutOf = new Map<number, number>();
       survivors.forEach((layoutIndex, prunedIndex) => layoutOf.set(prunedIndex, layoutIndex));
       for (const id of applied.grafted) {
-        grafted.add(id);
-        details.set(id, "Grafted into the campaign");
+        const record = issue(id);
+        record.grafted = true;
+        record.detail = "Grafted into the campaign";
         const pruned = placeOf.get(id)!;
         let target = layoutOf.get(pruned);
         if (target === undefined) {
@@ -509,12 +584,12 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
         { waves, started },
         e.waves.map((wave: unknown[]) => wave.map(String)),
       );
-      const survivors = liveLayoutWaves(layout, pruned);
+      const survivors = liveLayoutWaves(
+        layout,
+        idsWhere(records, (r) => r.pruned),
+      );
       const layoutStarted = started ? (survivors[started - 1] ?? layout.length - 1) + 1 : 0;
-      const prunedOut = layout
-        .slice(layoutStarted)
-        .flat()
-        .filter((id) => pruned.has(id));
+      const prunedOut = layout.slice(layoutStarted).flat().filter(isPruned);
       layout = [
         ...layout.slice(0, layoutStarted),
         ...replanned.slice(started).map((wave) => [...wave]),
@@ -525,9 +600,6 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
       if (stopped.size) stopped = new Set(waves[parkedWave] ?? []);
     }
   }
-  // `grafted` is transient (ADR 0014): an id reads `grafted` only while unstarted, and
-  // becomes `running` on pickup — so drop any grafted id that has since reached an outcome.
-  for (const id of [...grafted]) if (outcomes.has(id)) grafted.delete(id);
 
   // Crash reconciliation (design §2.3, §7): liveness comes from the host-slot lease — a
   // run holds a slot while alive (§8). When the injected probe says the run is dead
@@ -549,14 +621,14 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
     ),
   );
   if (opts.alive === false && !sinceLatestWave.some((e) => stopMarkers.has(e.event))) {
-    for (const [id, status] of outcomes) {
+    for (const record of records.values()) {
       // A pending green reads `running` (design §2.2) but reached a green verdict — it is
       // banked-but-unmerged work a redrive lands, not a verdict-less in-flight crash — so it is
       // never crash-folded. Only a genuinely in-flight `running` member (no verdict) reconciles.
-      if (status !== "running" || pendingGreen.has(id)) continue;
-      outcomes.set(id, "parked");
-      parkReasons.set(id, "crash");
-      details.set(id, "Crashed — the run died with no verdict; redrive");
+      if (record.outcome !== "running" || record.pendingGreen) continue;
+      record.outcome = "parked";
+      record.parkReason = "crash";
+      record.detail = "Crashed — the run died with no verdict; redrive";
     }
   }
 
@@ -565,26 +637,16 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
   const ungatedMerge = relevant.slice(lastBaseGate + 1).some((e) => e.event === "merged" && !e.alreadyMerged);
 
   return {
+    ...issueFieldsOf(records),
     waves,
     layout,
-    pruned,
-    grafted,
-    conflictParked,
     name,
     festiveOffset,
-    outcomes,
-    sessions,
-    pendingGreen,
-    answered,
-    details,
-    titles,
-    mergedAt,
     closedWaves,
     currentWave,
     parkedWave,
     inFlightWave: inFlightWave(),
     startedWaves: startedCount(),
-    parkReasons,
     redBase,
     stopped,
     anomalies,

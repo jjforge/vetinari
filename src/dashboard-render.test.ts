@@ -3,7 +3,6 @@
 // cross-surface invariants both pages must hold (via the status barrel).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { join } from "node:path";
 import {
   DASHBOARD_PALETTE_CSS,
   stateColor,
@@ -19,7 +18,6 @@ import {
   archiveRowMatches,
   archiveRunHref,
   cappedRawRows,
-  event,
   formatStatusText,
   highlightJsonLine,
   isNotableHostEvent,

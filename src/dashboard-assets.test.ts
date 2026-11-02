@@ -23,7 +23,7 @@ import {
   GRAFT_SCRIPT,
 } from "./dashboard-assets.ts";
 import type { GraftRejection } from "./plan.ts";
-import { cappedRawRows, isNotableHostEvent, renderLandingShell } from "./status.ts";
+import { renderLandingShell } from "./status.ts";
 import { issueDetailSheetMarkup } from "./dashboard-render-issue.ts";
 
 test("the live tail script takes its follow and render caps from the exported constants (#594)", () => {

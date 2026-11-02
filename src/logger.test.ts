@@ -115,6 +115,9 @@ test("readHostLog returns the host log newest-first, bounded to the most recent 
       recent.map((e) => (e as unknown as { i: number }).i),
       [4, 3],
     );
+
+    // A zero window reads no rows — not the whole log (`slice(-0)` is `slice(0)`).
+    assert.deepEqual(readHostLog(0), [], "a zero limit reads no rows");
   });
 });
 
@@ -144,6 +147,9 @@ test("readHostLogLines returns the raw JSONL lines untouched, in file order, bou
       readHostLogLines(2).map((l) => JSON.parse(l).i),
       [2, 3],
     );
+
+    // A zero window reads no lines — not the whole log.
+    assert.deepEqual(readHostLogLines(0), [], "a zero limit reads no lines");
   });
 });
 

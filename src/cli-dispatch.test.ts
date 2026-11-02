@@ -575,8 +575,9 @@ test("dispatch parked names a redrive-only park and its recovery when no per-iss
   assert.doesNotMatch(out, /reply/i, "a red-base park is not answered by a reply");
 });
 
-// The parity the `parked` listing and the gateway's `/status` keep (#685): over one campaign on disk —
-// its event log and parked records — both name the same redrive-only hold, and the same move, or neither does.
+// The parity the `parked` listing and the gateway's `/status` keep (#685, #709): over one campaign on disk —
+// its event log and parked records — both name the same hold, wave and move, or neither does. Each
+// surface keeps `recoverySentence`'s backticks; the parity strips them before matching.
 const holdParity = async (events: unknown[], records: { taskId: string; reason: ParkReason; answer?: string }[], alive = false) => {
   const dir = mkdtempSync(join(tmpdir(), "vetinari-hold-parity-"));
   const cfg = {
@@ -599,17 +600,21 @@ const holdParity = async (events: unknown[], records: { taskId: string; reason: 
     projectHasLiveCampaign: () => alive,
   });
   await dispatch({ kind: "parked" }, deps);
-  const cli = /^campaign parked \(([a-z-]+)\) — (.*)$/m.exec(logged.join("\n"));
-  const gateway = /^ {2}⏸ ([a-z-]+) — (.*)$/m.exec(formatGatewayStatus([buildStatus(cfg, { liveness: alive ? "live" : "dead" })]));
-  return { cli: cli && [cli[1], cli[2]], gateway: gateway && [gateway[1], gateway[2]] };
+  const cliText = logged.join("\n").replaceAll("`", "");
+  const gatewayText = formatGatewayStatus([buildStatus(cfg, { liveness: alive ? "live" : "dead" })]).replaceAll("`", "");
+  const cli = /^campaign parked \(([a-z-]+)\) at wave (\d+) — (.*)$/m.exec(cliText);
+  const gateway = /^ {2}⏸ ([a-z-]+) at wave (\d+) — (.*)$/m.exec(gatewayText);
+  return { cli: cli && cli.slice(1), gateway: gateway && gateway.slice(1), cliText, gatewayText };
 };
 
-const RED_BASE_HOLD = ["red-base", "Fix forward on the base, then `vetinari redrive`."];
+const RED_BASE_HOLD = ["red-base", "1", "Fix forward on the base, then vetinari redrive."];
 
 test("`vetinari parked` and `/status` name the same hold for a red-base campaign (#685)", async () => {
-  const { cli, gateway } = await holdParity(redBaseParkedCampaign(), []);
+  const { cli, gateway, cliText, gatewayText } = await holdParity(redBaseParkedCampaign(), []);
   assert.deepEqual(cli, RED_BASE_HOLD);
   assert.deepEqual(gateway, RED_BASE_HOLD);
+  assert.match(cliText, /^merged base gated red$/m, "the stop marker's detail");
+  assert.match(gatewayText, /^ {2}merged base gated red$/m);
 });
 
 test("`vetinari parked` and `/status` name the same hold for a crashed campaign (#685)", async () => {
@@ -619,7 +624,7 @@ test("`vetinari parked` and `/status` name the same hold for a crashed campaign 
     { event: "spawn", taskId: "436" },
   ];
   const { cli, gateway } = await holdParity(crashed, [], false);
-  assert.deepEqual(cli, ["crash", "`vetinari redrive`."]);
+  assert.deepEqual(cli, ["crash", "1", "vetinari redrive."]);
   assert.deepEqual(gateway, cli);
 });
 
@@ -639,16 +644,113 @@ test("`vetinari parked` and `/status` name no hold once the parked wave is prune
   assert.equal(gateway, null);
 });
 
-test("`vetinari parked` and `/status` name no hold while a parked record is listed (#685)", async () => {
-  const question = [
+// A campaign whose second wave held on a member park, with that member's record on disk.
+const memberParkedCampaign = (reason: "question" | "conflict") => [
+  { event: "campaign-start", waves: [["435"], ["436"]] },
+  { event: "wave-start", index: 0, tasks: ["435"] },
+  { event: "green", taskId: "435" },
+  { event: "merged", taskId: "435" },
+  { event: "wave-done", index: 0, merged: ["435"] },
+  { event: "wave-start", index: 1, tasks: ["436"] },
+  ...(reason === "conflict" ? [{ event: "green", taskId: "436" }] : []),
+  { event: "parked", taskId: "436", reason },
+  { event: "campaign-parked", index: 1, reason, detail: `436 parked (${reason})` },
+];
+
+for (const [reason, move] of [
+  ["question", "Answer it."],
+  ["conflict", "Resolve the conflict on the base, then vetinari redrive."],
+] as const)
+  test(`\`vetinari parked\` and \`/status\` name a dead \`${reason}\` stop, its holding issue and move beside its listed record (#709)`, async () => {
+    const { cli, gateway, cliText, gatewayText } = await holdParity(memberParkedCampaign(reason), [{ taskId: "436", reason }]);
+    assert.deepEqual(cli, [reason, "2", move]);
+    assert.deepEqual(gateway, cli);
+    assert.match(cliText, /^holding: #436$/m);
+    assert.match(gatewayText, /^ {2}holding: #436$/m);
+    assert.match(cliText, /=== 436 \(/, "the record is still listed");
+  });
+
+test("`vetinari parked` and `/status` name a dead `stopped` campaign at its next wave (#709)", async () => {
+  const stopped = [
+    { event: "campaign-start", waves: [["436"], ["437"]] },
+    { event: "wave-start", index: 0, tasks: ["436"] },
+    { event: "green", taskId: "436" },
+    { event: "merged", taskId: "436" },
+    { event: "wave-done", index: 0, merged: ["436"] },
+    { event: "campaign-parked", index: 1, reason: "stopped", detail: "stopped by an operator" },
+  ];
+  const { cli, gateway } = await holdParity(stopped, []);
+  assert.deepEqual(cli, ["stopped", "2", "vetinari redrive to resume it."]);
+  assert.deepEqual(gateway, cli);
+});
+
+test("`vetinari parked` and `/status` name a dead `cleared` campaign at its next unrun wave (#709)", async () => {
+  const cleared = [
+    { event: "campaign-start", waves: [["436"], ["437"], ["438"]] },
+    { event: "wave-start", index: 0, tasks: ["436"] },
+    { event: "green", taskId: "436" },
+    { event: "merged", taskId: "436" },
+    { event: "wave-done", index: 0, merged: ["436"] },
+    { event: "wave-start", index: 1, tasks: ["437"] },
+    { event: "parked", taskId: "437", reason: "question" },
+    { event: "campaign-parked", index: 1, reason: "question", detail: "437 parked" },
+    { event: "prune", target: "437", removed: ["437"], dropped: ["437"] },
+  ];
+  const { cli, gateway } = await holdParity(cleared, []);
+  assert.deepEqual(cli, ["cleared", "3", "vetinari redrive."]);
+  assert.deepEqual(gateway, cli);
+});
+
+test("`vetinari parked` and `/status` name a campaign that died between waves as a `crash` at its next wave (#709)", async () => {
+  const betweenWaves = [
+    { event: "campaign-start", waves: [["436"], ["437"]] },
+    { event: "wave-start", index: 0, tasks: ["436"] },
+    { event: "green", taskId: "436" },
+    { event: "merged", taskId: "436" },
+    { event: "wave-done", index: 0, merged: ["436"] },
+  ];
+  const { cli, gateway } = await holdParity(betweenWaves, []);
+  assert.deepEqual(cli, ["crash", "2", "vetinari redrive."]);
+  assert.deepEqual(gateway, cli);
+});
+
+test("`vetinari parked` and `/status` name a failed `merge` campaign's issue, cause, error line and move (#709)", async () => {
+  const failedMerge = [
     { event: "campaign-start", waves: [["436"]] },
     { event: "wave-start", index: 0, tasks: ["436"] },
-    { event: "parked", taskId: "436", reason: "question" },
-    { event: "campaign-parked", index: 0 },
+    { event: "green", taskId: "436" },
+    { event: "failed", taskId: "436", detail: "Updating 1a2b..3c4d\nerror: Your local changes…" },
+    { event: "campaign-failed", index: 0, detail: "436 failed" },
   ];
-  const { cli, gateway } = await holdParity(question, [{ taskId: "436", reason: "question" }]);
+  const { cliText, gatewayText } = await holdParity(failedMerge, []);
+  const line = "#436 (merge): error: Your local changes… — Fix the checkout, then vetinari redrive.";
+  assert.ok(cliText.split("\n").includes(line), cliText);
+  assert.match(gatewayText, /^ {2}✖ failed at wave 1$/m);
+  assert.ok(gatewayText.split("\n").includes(`  ${line}`), gatewayText);
+  assert.doesNotMatch(cliText, /nothing parked/);
+  assert.doesNotMatch(gatewayText, /nothing parked/i);
+});
+
+test("`vetinari parked` and `/status` number the held wave over the display waves, a pruned one included (#709)", async () => {
+  const prunedFirst = [
+    { event: "campaign-start", waves: [["436"], ["437"], ["438"]] },
+    { event: "prune", target: "436", removed: ["436"], dropped: [] },
+    { event: "wave-start", index: 0, tasks: ["437"] },
+    { event: "green", taskId: "437" },
+    { event: "merged", taskId: "437" },
+    { event: "wave-done", index: 0, merged: ["437"] },
+    { event: "campaign-parked", index: 1, reason: "stopped" },
+  ];
+  const { cli, gateway } = await holdParity(prunedFirst, []);
+  assert.deepEqual(cli, ["stopped", "3", "vetinari redrive to resume it."]);
+  assert.deepEqual(gateway, cli);
+});
+
+test("`vetinari parked` and `/status` give a live campaign no stopped answer (#709)", async () => {
+  const { cli, gateway, cliText } = await holdParity(redBaseParkedCampaign(), [], true);
   assert.equal(cli, null);
   assert.equal(gateway, null);
+  assert.equal(cliText, "nothing parked");
 });
 
 test("`vetinari parked` and `/status` both name a red-base hold beside an out-of-plan parked record (#685)", async () => {

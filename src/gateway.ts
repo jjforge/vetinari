@@ -26,7 +26,7 @@ import {
 import { credentialsExposureWarning, gatewayConfigDir, readProjects } from "./registry.ts";
 import { notice } from "./notice.ts";
 import { Refusal } from "./refusal.ts";
-import { PARK_REASON_FACTS, campaignParkHold, recoverySentence } from "./park-reasons.ts";
+import { PARK_REASON_FACTS, campaignHold, campaignHoldLines, recoverySentence, type CampaignHold } from "./park-reasons.ts";
 import {
   buildAllStatus,
   campaignRunning,
@@ -552,14 +552,31 @@ export function parkRecoveryMove(reason: ParkReason, issue: string): string {
   return reason === "stalled" ? `Reply to this message with guidance, or \`prune #${issue}\`.` : "Reply to this message to answer.";
 }
 
-/**
- * The move a campaign-level park asks for, where no single issue is named (the `/status` summary):
- * the reason's campaign-level move as a sentence — so an operator stop (#403) reads a plain
- * redrive, never a per-issue `vetinari run <id>` with a blank id.
- */
-export function campaignParkMove(reason: ParkReason): string {
-  return recoverySentence(PARK_REASON_FACTS[reason].campaignMove, "");
-}
+/** A project's {@link campaignHold} off its status: its display waves, and its liveness (absent
+ * reads as `unknown`, which is treated as live). */
+const gatewayCampaignHold = (s: CampaignStatus): CampaignHold | undefined =>
+  campaignHold({
+    waves: s.waves.map((wave) => ({
+      status: wave.status,
+      reason: wave.reason,
+      pruned: wave.pruned,
+      issues: wave.issues.map((issue) => ({
+        id: issue.issueNumber,
+        status: issue.status,
+        reason: issue.reason,
+        cause: issue.cause,
+        failedDetail: issue.failedDetail,
+      })),
+    })),
+    liveness: s.liveness ?? "unknown",
+    stopDetail: s.stopDetail,
+  });
+
+/** The `/status` lines naming a stopped campaign's hold, before their indent. */
+const statusHoldLines = (hold: CampaignHold): string[] => [
+  hold.state === "failed" ? `✖ failed at wave ${hold.wave}` : `⏸ ${hold.reason} at wave ${hold.wave} — ${hold.move}`,
+  ...campaignHoldLines(hold),
+];
 
 /**
  * A park announcement built by the one shared `notice()` skeleton (design §10) — the same
@@ -614,17 +631,15 @@ export function formatGatewayStatus(statuses: CampaignStatus[]): string {
       .map((k) => `${STATE_WORD[k]} ${counts[k]}`)
       .join(" · ");
     if (countLine) lines.push(`  ${countLine}`);
+    // A stopped campaign names its held wave, why, and the move that resumes it — whether or not a
+    // parked record is listed below (a red-base/crash park writes none, so the queue alone would
+    // misreport it as idle). A truly idle project, or a live one, reads "nothing parked".
+    const hold = gatewayCampaignHold(s);
+    if (hold) lines.push(...statusHoldLines(hold).map((line) => `  ${line}`));
     if (s.parked.length) {
       lines.push("  parked queue:");
       for (const p of s.parked) lines.push(`    ⏸ #${p.issueNumber} — ${p.reason}`);
-    } else {
-      // A red-base/crash park leaves no per-issue record (a conflict park writes one, listed in
-      // the parked queue above), so "nothing parked" would misreport the parked campaign as idle
-      // and point at a reply that cannot resolve it. Name the hold and the recovery it actually
-      // needs; a truly idle project still reads "nothing parked".
-      const redrive = campaignParkHold(s);
-      lines.push(redrive ? `  ⏸ ${redrive} — ${campaignParkMove(redrive)}` : "  nothing parked");
-    }
+    } else if (!hold) lines.push("  nothing parked");
   }
   // The reply advice is correct only for an answerable park (question/stalled — the holds that
   // leave a record), so show it only when one exists. When only redrive-only holds are parked the
@@ -632,7 +647,7 @@ export function formatGatewayStatus(statuses: CampaignStatus[]): string {
   // nothing parked, with no question to reply to.
   if (statuses.some((s) => s.parked.length > 0)) {
     lines.push("", "Reply to a question message to answer and resume it.");
-  } else if (!statuses.some((s) => campaignParkHold(s))) {
+  } else if (!statuses.some((s) => gatewayCampaignHold(s))) {
     lines.push("", "Nothing parked across these projects.");
   }
   return lines.join("\n");

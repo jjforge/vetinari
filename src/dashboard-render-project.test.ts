@@ -909,7 +909,7 @@ const seedAnsweredPark = (dir: string) => {
 test("an answered park under a live campaign renders as a steady `answered` row with no parked card", () => {
   const dir = join(tmpdir(), `vetinari-render-answered-live-${Date.now()}`);
   seedAnsweredPark(dir);
-  const html = renderStatusPage(buildStatus(cfgFor(dir), { alive: true }), { leaseLive: true });
+  const html = renderStatusPage(buildStatus(cfgFor(dir), { liveness: "live" }), { leaseLive: true });
   assert.match(
     html,
     /<button type="button" class="wave-member running"[^>]*><span class="dot running idle"><\/span>#301 [^]*?<small>answered<\/small><\/button>/,
@@ -921,7 +921,7 @@ test("an answered park under a live campaign renders as a steady `answered` row 
 test("an answered park with no live campaign stays a parked card awaiting re-admit, with Redrive offered", () => {
   const dir = join(tmpdir(), `vetinari-render-answered-idle-${Date.now()}`);
   seedAnsweredPark(dir);
-  const html = renderStatusPage(buildStatus(cfgFor(dir), { alive: false }), { prune: true, graft: true, leaseLive: false });
+  const html = renderStatusPage(buildStatus(cfgFor(dir), { liveness: "dead" }), { prune: true, graft: true, leaseLive: false });
   assert.match(html, /<button type="button" class="wave-member parked"[^>]*>[^]*?#301 /);
   assert.match(html, /<div class="parked-card-meta">answered — awaiting re-admit · question<\/div>/);
   assert.match(html, /<button type="button" class="redrive-btn" data-redrive-open>Redrive<\/button>/);
@@ -2909,7 +2909,7 @@ test("an archived run's row ends with its base-gate total and its expanded waves
           startedAt: "2026-10-30T00:00:00.000Z",
           state: "stalled",
           issues: 3,
-          status: buildStatus(archiveStatusConfig("beta", archiveFile), { dead: true }),
+          status: buildStatus(archiveStatusConfig("beta", archiveFile), { archived: true }),
         },
       ],
     },

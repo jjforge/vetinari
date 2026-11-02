@@ -168,7 +168,8 @@ export function inFlightRunning(status: CampaignStatus): StatusIssue[] {
  * unit-testable.
  */
 export function buildLiveTail(cfg: ResolvedConfig): LiveTail {
-  const status = buildStatus(cfg);
+  // No host config dir reaches the tail, so it cannot probe the lease: an `unknown` read.
+  const status = buildStatus(cfg, { liveness: "unknown" });
   const agents: TailAgent[] = inFlightRunning(status).map((issue) => ({ issue: issue.issueNumber, status: "running" }));
   const lines: TailLine[] = [];
   for (const agent of agents) {

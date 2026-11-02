@@ -4,6 +4,7 @@ import { readEventLog } from "./event-log.ts";
 import { listParkedIn, parkedDirOf } from "./state.ts";
 import type { RouteHandler } from "./dashboard-http.ts";
 import { projectHasLiveCampaign } from "./lease.ts";
+import { livenessFromProbe } from "./campaign-read.ts";
 
 /**
  * `GET /api/issue?project=<name>&issue=<number>[&run=<token>]` — one issue's
@@ -36,19 +37,21 @@ export const handleApiIssue: RouteHandler = (req, res, url, deps) => {
       res.writeHead(404).end(`unknown run: ${run}`);
       return true;
     }
-    // Read-only from the archived log: a finished run has no parked reply to offer.
-    const detail = reconstructIssueDetail(readEventLog({ logFile: match.file }), issue);
+    // Read-only from the archived log: a finished run has no parked reply to offer, and is dead,
+    // so an issue it left in flight reads `parked{crash}` as its chip does.
+    const detail = reconstructIssueDetail(readEventLog({ logFile: match.file }), issue, { liveness: "dead", parked: [] });
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ project: pointer.project, ...detail, archived: true }));
     return true;
   }
-  // A live campaign lease shows an answered park `running` in the `answered` phase, as the board does.
-  const alive = projectHasLiveCampaign(deps.configDir, pointer.project);
-  const detail = reconstructIssueDetail(readEventLog({ logFile: logFileOf(pointer.baseLocation) }), issue, { alive });
+  // Read in the board's mode, over its parked records: a live campaign lease shows an answered park
+  // `running` in the `answered` phase, no lease crash-folds an issue left in flight.
+  const liveness = livenessFromProbe(() => projectHasLiveCampaign(deps.configDir, pointer.project));
+  const records = listParkedIn(parkedDirOf(pointer.baseLocation));
+  const detail = reconstructIssueDetail(readEventLog({ logFile: logFileOf(pointer.baseLocation) }), issue, { liveness, parked: records });
   // A parked issue also carries its reply payload — the full question and the
   // agent's offered options — so the sheet can draw its reply block (story:
   // parked-question reply). Read live from the project's own parked records.
-  const records = listParkedIn(parkedDirOf(pointer.baseLocation));
   const parked = detail.status === "parked" ? parkedReplyFor(records, issue) : undefined;
   // An answered record — live or not — carries its delivered answer, which the sheet shows read-only.
   const answered = parkedAnswerFor(records, issue);

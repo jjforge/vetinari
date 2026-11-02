@@ -822,6 +822,7 @@ test("reconstructIssueDetail folds an issue's turn log, count, elapsed and statu
       }),
     ],
     "101",
+    { liveness: "unknown", parked: [] },
   );
 
   assert.equal(detail.issueNumber, "101");
@@ -876,6 +877,7 @@ test("reconstructIssueDetail surfaces the preserved worktree path for a parked i
       }),
     ],
     "102",
+    { liveness: "unknown", parked: [] },
   );
 
   // The real per-task worktree the loop logged when it preserved the parked slot —
@@ -910,7 +912,7 @@ test("reconstructIssueDetail carries a question member's own reason inside a red
     event("parked", { ts: "2025-01-01T00:03:00.000Z", taskId: "612", reason: "question" }),
     event("campaign-parked", { ts: "2025-01-01T00:04:00.000Z", index: 0, detail: "npm test failed" }),
   ];
-  const detail = reconstructIssueDetail(events, "612");
+  const detail = reconstructIssueDetail(events, "612", { liveness: "unknown", parked: [] });
   assert.equal(detail.status, "parked");
   assert.equal(detail.reason, "question");
 });
@@ -1101,7 +1103,10 @@ test("reconstructIssueDetail carries a live running issue's phase for the sheet 
     event("turn", { ts: "2025-01-01T00:03:00.000Z", taskId: "101", turn: 0, summary: "s" }),
     event("gate", { ts: "2025-01-01T00:04:00.000Z", taskId: "101", cmds: ["npm-test"], skipped: 0 }),
   ];
-  assert.deepEqual(reconstructIssueDetail(events, "101").phase, { label: "testing · npm-test", steady: false });
+  assert.deepEqual(reconstructIssueDetail(events, "101", { liveness: "unknown", parked: [] }).phase, {
+    label: "testing · npm-test",
+    steady: false,
+  });
 
   // A completed (merged) issue is not running, so the sheet carries no phase.
   const merged = [
@@ -1109,7 +1114,7 @@ test("reconstructIssueDetail carries a live running issue's phase for the sheet 
     event("green", { ts: "2025-01-01T00:05:00.000Z", taskId: "101", branch: "agent/101", commits: [] }),
     event("merged", { ts: "2025-01-01T00:06:00.000Z", taskId: "101", branch: "agent/101" }),
   ];
-  assert.equal(reconstructIssueDetail(merged, "101").phase, undefined);
+  assert.equal(reconstructIssueDetail(merged, "101", { liveness: "unknown", parked: [] }).phase, undefined);
 });
 
 test("issuePhase re-establishes a phase after a park is re-admitted (design §5 step 3)", () => {

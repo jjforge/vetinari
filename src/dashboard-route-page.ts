@@ -51,7 +51,7 @@ export const handlePage: RouteHandler = async (req, res, url, deps) => {
   const requestedRun = url.searchParams.get("run") ?? undefined;
   const match = requestedRun ? archivedRuns.find((r) => r.run === requestedRun) : undefined;
   // Each row's body renders the run's reconstructed status read-only: point
-  // buildStatus at the archived log with `dead: true`; its dir holds no parked records,
+  // buildStatus at the archived log as an archived read (`dead`); its dir holds no parked records,
   // so the status carries none (a finished run has nothing to act on). A stalled run's
   // log ends with no terminal event, so the reducer folds its in-flight `running` issues,
   // dead with no verdict, to `parked{crash}` — an archived run must never read as live
@@ -62,7 +62,7 @@ export const handlePage: RouteHandler = async (req, res, url, deps) => {
     startedAt: r.startedAt,
     state: r.state,
     issues: r.issues,
-    status: buildStatus(archiveStatusConfig(selected.project, r.file), { dead: true }),
+    status: buildStatus(archiveStatusConfig(selected.project, r.file), { archived: true }),
   }));
   // The Redrive campaign control (design §7, §11): whether a campaign process still holds the
   // host lease — the same live-lease probe crash detection reads — gates it, and the base

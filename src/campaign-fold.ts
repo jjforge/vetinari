@@ -228,12 +228,13 @@ const ANSWER_SETTLING_EVENTS: ReadonlySet<string> = new Set(["spawn", "parked", 
  * Only the latest `campaign-start` and everything after it is folded (a fresh
  * campaign supersedes an earlier one in the same log); the plan (the waves) comes
  * from `campaign-start`, so a log with no `campaign-start` frames no waves. This is
- * the load-bearing seam of ADR 0005: `buildStatus` renders it and the `campaign`
- * loop re-reads it each wave.
+ * the load-bearing seam of ADR 0005: the campaign read (`campaign-read.ts`) builds every
+ * display and CLI reader's lifecycles on it, and the `campaign` loop re-reads it each wave.
  * `opts.alive` is the injected liveness probe (design §7): `false` means the run's
  * process is gone (its host slot is not held, §8), so an in-flight `running` issue with
  * no terminal stop marker since the latest `wave-start` reconciles to parked{crash};
- * omitted/`true` never crash-folds.
+ * omitted/`true` never crash-folds. Only the campaign read passes it, off its named liveness
+ * mode (`dead`).
  */
 export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: boolean } = {}): ReducedCampaign {
   const latestCampaignIndex = events.findLastIndex((e) => e.event === "campaign-start" && Array.isArray(e.waves));
@@ -605,7 +606,8 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
  *
  * `opts.alive === true` (the project holds a live campaign lease) applies the one display overlay:
  * an answered park ({@link answeredAwaitingReadmit}) reads `running` — the live campaign owns its
- * re-admit, so it is no longer held on a human. With no live campaign it stays `parked`.
+ * re-admit, so it is no longer held on a human. With no live campaign it stays `parked`. Readers
+ * get this off the campaign read's `live` mode rather than passing `alive` themselves.
  */
 export function issueLifecycle(r: ReducedCampaign, id: string, opts: { alive?: boolean } = {}): IssueLifecycle {
   const base = r.outcomes.get(id) ?? "unstarted";

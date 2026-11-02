@@ -31,7 +31,7 @@ import {
  * from, and collect which lifecycle `DisplayStatus` chips, which `Membership` badges,
  * and which `RunState` cards actually surface across all of them: the live status per
  * project (`buildStatus` + `cardState`) plus each archived run read back as a dead run
- * (`buildStatus({ dead: true })`, the stalled read the page does, ADR 0019). This is the
+ * (`buildStatus({ archived: true })`, the stalled read the page does, ADR 0019). This is the
  * coverage guard — it asserts the demo *renders* each state, not that the fixture literal
  * names it.
  */
@@ -51,7 +51,7 @@ function coverageFromModel(configDir: string): { statuses: Set<DisplayStatus>; m
     runStates.add(cardState(live));
     collect(live.waves);
     for (const run of listArchivedRuns(pointer.baseLocation)) {
-      collect(buildStatus(archiveStatusConfig(pointer.project, run.file), { dead: true }).waves);
+      collect(buildStatus(archiveStatusConfig(pointer.project, run.file), { archived: true }).waves);
     }
   }
   return { statuses, memberships, runStates };

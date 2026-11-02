@@ -39,7 +39,7 @@ export const handleRedrive: RouteHandler = async (req, res, url, deps) => {
   // Re-check the safety rule the control gates on — the same live-lease probe crash detection
   // reads (design §8), folded through the campaign state so a crash reads as stopped.
   const leaseLive = projectHasLiveCampaign(deps.configDir, project);
-  const status = buildStatus(statusConfigFromPointer(pointer), { alive: leaseLive });
+  const status = buildStatus(statusConfigFromPointer(pointer), { liveness: leaseLive ? "live" : "dead" });
   // The fold reads the live waves only — a pruned wave is out of the plan (its empty fold
   // `unstarted` would otherwise misread a finished campaign as never-run).
   const waves = liveWaves(status);

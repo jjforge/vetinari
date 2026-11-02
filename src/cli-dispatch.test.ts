@@ -604,7 +604,16 @@ const holdParity = async (events: unknown[], records: { taskId: string; reason: 
   const gatewayText = formatGatewayStatus([buildStatus(cfg, { liveness: alive ? "live" : "dead" })]).replaceAll("`", "");
   const cli = /^campaign parked \(([a-z-]+)\) at wave (\d+) — (.*)$/m.exec(cliText);
   const gateway = /^ {2}⏸ ([a-z-]+) at wave (\d+) — (.*)$/m.exec(gatewayText);
-  return { cli: cli && cli.slice(1), gateway: gateway && gateway.slice(1), cliText, gatewayText };
+  const cliFailed = /^campaign failed at wave (\d+)$/m.exec(cliText);
+  const gatewayFailed = /^ {2}✖ failed at wave (\d+)$/m.exec(gatewayText);
+  return {
+    cli: cli && cli.slice(1),
+    gateway: gateway && gateway.slice(1),
+    cliFailedWave: cliFailed && cliFailed[1],
+    gatewayFailedWave: gatewayFailed && gatewayFailed[1],
+    cliText,
+    gatewayText,
+  };
 };
 
 const RED_BASE_HOLD = ["red-base", "1", "Fix forward on the base, then vetinari redrive."];
@@ -724,11 +733,31 @@ test("`vetinari parked` and `/status` name a failed `merge` campaign's issue, ca
   ];
   const { cliText, gatewayText } = await holdParity(failedMerge, []);
   const line = "#436 (merge): error: Your local changes… — Fix the checkout, then vetinari redrive.";
-  assert.ok(cliText.split("\n").includes(line), cliText);
+  const cliLines = cliText.split("\n");
+  assert.ok(cliLines.includes(line), cliText);
+  const header = cliLines.indexOf("campaign failed at wave 1");
+  assert.ok(header !== -1 && header < cliLines.indexOf(line), `the failed header precedes the issue line:\n${cliText}`);
   assert.match(gatewayText, /^ {2}✖ failed at wave 1$/m);
   assert.ok(gatewayText.split("\n").includes(`  ${line}`), gatewayText);
   assert.doesNotMatch(cliText, /nothing parked/);
   assert.doesNotMatch(gatewayText, /nothing parked/i);
+});
+
+test("`vetinari parked` and `/status` name the same wave for a campaign that failed at its second wave (#719)", async () => {
+  const failedSecond = [
+    { event: "campaign-start", waves: [["435"], ["436"]] },
+    { event: "wave-start", index: 0, tasks: ["435"] },
+    { event: "green", taskId: "435" },
+    { event: "merged", taskId: "435" },
+    { event: "wave-done", index: 0, merged: ["435"] },
+    { event: "wave-start", index: 1, tasks: ["436"] },
+    { event: "green", taskId: "436" },
+    { event: "failed", taskId: "436", detail: "error: Your local changes…" },
+    { event: "campaign-failed", index: 1, detail: "436 failed" },
+  ];
+  const { cliFailedWave, gatewayFailedWave } = await holdParity(failedSecond, []);
+  assert.equal(cliFailedWave, "2");
+  assert.equal(gatewayFailedWave, cliFailedWave);
 });
 
 test("`vetinari parked` and `/status` number the held wave over the display waves, a pruned one included (#709)", async () => {

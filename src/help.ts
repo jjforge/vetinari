@@ -130,7 +130,7 @@ export const MODES: Mode[] = [
   {
     signature: "parked",
     blurb:
-      "list parked tasks and their questions. When the campaign has stopped (no campaign process is running), it says so first: for a parked campaign, its reason, the wave that holds it, the move that resumes it, the issues holding it and the stop's detail; for a failed campaign, each failed issue with its failure cause (`run` or `merge`), its error line and the move that recovers it",
+      "list parked tasks and their questions. When the campaign has stopped (no campaign process is running), it says so first: for a parked campaign, its reason, the wave that holds it, the move that resumes it, the issues holding it and the stop's detail; for a failed campaign, the wave it failed at, then each failed issue with its failure cause (`run` or `merge`), its error line and the move that recovers it",
   },
   {
     signature: "clear",

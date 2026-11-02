@@ -258,17 +258,44 @@ test("parseArgs keeps install's raw args, so the handler refuses a bad --dir (it
   assert.deepEqual(parseArgs(["install", "--dir", "--dry-run"]), { kind: "install", args: ["--dir", "--dry-run"] });
 });
 
-// The host commands `src/cli.mts` still routes inline, ahead of `parseArgs` — matched on
-// a command's first word (so `gateway install` is covered by `gateway`). Each ticket that
-// moves one into `dispatchHost` removes its name; the last one deletes the list.
-const STILL_INLINE = ["statusline"];
+test("parseArgs maps bare statusline to the renderer, keeping --base-b64 raw and ignoring a stray token", () => {
+  assert.deepEqual(parseArgs(["statusline"]), { kind: "statusline", sub: "render", baseB64: undefined });
+  assert.deepEqual(parseArgs(["statusline", "--base-b64", "ZWNobyBoaQ=="]), { kind: "statusline", sub: "render", baseB64: "ZWNobyBoaQ==" });
+  // A trailing `--base-b64` carries "" (the handler reads it as no base command).
+  assert.deepEqual(parseArgs(["statusline", "--base-b64"]), { kind: "statusline", sub: "render", baseB64: "" });
+  // The subcommand is the first token only: `statusline foo install` runs the renderer.
+  assert.deepEqual(parseArgs(["statusline", "foo", "install"]), { kind: "statusline", sub: "render", baseB64: undefined });
+});
+
+test("parseArgs maps statusline install and uninstall, reading --run-command raw and --dry-run", () => {
+  assert.deepEqual(parseArgs(["statusline", "install"]), { kind: "statusline", sub: "install", runCommand: undefined, dryRun: false });
+  assert.deepEqual(parseArgs(["statusline", "install", "--run-command", "npx vetinari statusline", "--dry-run"]), {
+    kind: "statusline",
+    sub: "install",
+    runCommand: "npx vetinari statusline",
+    dryRun: true,
+  });
+  // A trailing `--run-command` carries "" (the handler falls back to the default).
+  assert.deepEqual(parseArgs(["statusline", "install", "--run-command"]), {
+    kind: "statusline",
+    sub: "install",
+    runCommand: "",
+    dryRun: false,
+  });
+  assert.deepEqual(parseArgs(["statusline", "uninstall"]), { kind: "statusline", sub: "uninstall", runCommand: undefined, dryRun: false });
+  assert.deepEqual(parseArgs(["statusline", "uninstall", "--dry-run", "stray"]), {
+    kind: "statusline",
+    sub: "uninstall",
+    runCommand: undefined,
+    dryRun: true,
+  });
+});
 
 test("every MODES signature parses to a command — none falls through to the unknown-mode usage", () => {
   for (const { signature } of MODES) {
     const words = signature.split(/\s+/);
     const end = words.findIndex((w) => /^[[<-]/.test(w));
     const argv = end < 0 ? words : words.slice(0, end);
-    if (STILL_INLINE.includes(argv[0])) continue;
     const cmd = parseArgs(argv);
     assert.ok(
       !(cmd.kind === "usage" && !cmd.missing),

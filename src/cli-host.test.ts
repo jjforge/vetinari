@@ -9,6 +9,7 @@ import type { OrchestratorEvent } from "./event-log.ts";
 import { Refusal } from "./refusal.ts";
 import { computeTidy, type TidySnapshot, type TidyTarget } from "./merge.ts";
 import type { ResolvedConfig } from "./config.ts";
+import type { Settings } from "./statusline-install.ts";
 
 type Collected = ReturnType<HostDeps["applyCollect"]>;
 
@@ -65,6 +66,11 @@ function makeHostDeps(overrides: Partial<HostDeps> = {}) {
     gh: () => Promise.reject(new Error("no gh in this fake")),
     runTgConnect: () => Promise.reject(new Error("no bot connection in this fake")),
     tgSend: () => Promise.reject(new Error("no Telegram in this fake")),
+    runStatusLine: () => Promise.reject(new Error("no status line render in this fake")),
+    readSettings: () => assert.fail("no settings read in this fake"),
+    writeSettings: () => assert.fail("no settings write in this fake"),
+    readInheritedStatusLine: () => undefined,
+    localStatusLineShadows: () => false,
     ...overrides,
   };
   return { deps, logged, errored, exitCodes, collectCalls };
@@ -339,6 +345,9 @@ test("help, a missing mode and the moved host commands run before the config loa
     ["init"],
     ["migrate", "--dry-run"],
     ["install", "--dir"],
+    ["statusline"],
+    ["statusline", "install"],
+    ["statusline", "uninstall", "--dry-run"],
   ]) {
     assert.equal(isHostCommand(parseArgs(argv)), true, argv.join(" "));
   }
@@ -874,4 +883,133 @@ test("init on a terminal leaves the bot connection alone when the offer is decli
   assert.deepEqual(connects, []);
   assert.deepEqual(logged.slice(1), ["\nDone: created 3 file(s), created 1 dir(s), updated .gitignore.", "<label step>"]);
   assert.deepEqual(exitCodes, []);
+});
+
+// The Claude Code status bar runs `statusline` on every refresh, in any directory, and
+// blanks the line on a non-zero exit: it must load no config and exit 0.
+const noConfigLoad: Partial<HostDeps> = {
+  resolveConfigPath: () => assert.fail("statusline must not resolve a config"),
+  loadConfig: () => assert.fail("statusline must not load a config"),
+};
+
+test("statusline renders once with the --base-b64 command decoded, loads no config and exits 0", async () => {
+  const renders: { baseCommand?: string }[] = [];
+  const { deps, logged, errored, exitCodes } = makeHostDeps({
+    ...noConfigLoad,
+    runStatusLine: (opts) => {
+      renders.push(opts);
+      return Promise.resolve();
+    },
+  });
+  await dispatchHost(parseArgs(["statusline", "--base-b64", Buffer.from("echo base").toString("base64")]) as HostCommand, deps);
+  assert.deepEqual(renders, [{ baseCommand: "echo base" }]);
+  assert.deepEqual(exitCodes, [0]);
+  assert.deepEqual(logged, []);
+  assert.deepEqual(errored, []);
+});
+
+test("statusline with no --base-b64, or a trailing one, renders with no base command", async () => {
+  for (const argv of [["statusline"], ["statusline", "--base-b64"]]) {
+    const renders: { baseCommand?: string }[] = [];
+    const { deps, exitCodes } = makeHostDeps({
+      ...noConfigLoad,
+      runStatusLine: (opts) => {
+        renders.push(opts);
+        return Promise.resolve();
+      },
+    });
+    await dispatchHost(parseArgs(argv) as HostCommand, deps);
+    assert.deepEqual(renders, [{ baseCommand: undefined }], argv.join(" "));
+    assert.deepEqual(exitCodes, [0]);
+  }
+});
+
+/** Fake settings IO for `statusline install|uninstall`, recording the dirs read and every write. */
+function settingsDeps(settings: Settings, opts: { inherited?: string; shadowed?: boolean } = {}) {
+  const reads: string[] = [];
+  const writes: { dir: string; settings: Settings }[] = [];
+  const h = makeHostDeps({
+    ...noConfigLoad,
+    readSettings: (dir) => {
+      reads.push(dir);
+      return settings;
+    },
+    writeSettings: (dir, s) => writes.push({ dir, settings: s }),
+    readInheritedStatusLine: () => opts.inherited,
+    localStatusLineShadows: (dir) => {
+      reads.push(dir);
+      return opts.shadowed ?? false;
+    },
+  });
+  return { ...h, reads, writes };
+}
+
+test("statusline install wraps cwd's existing line with the default run command, prints the plan and exits 0", async () => {
+  const { deps, logged, errored, exitCodes, reads, writes } = settingsDeps({ statusLine: { type: "command", command: "echo mine" } });
+  await dispatchHost(parseArgs(["statusline", "install"]) as HostCommand, deps);
+  assert.deepEqual(reads, ["/repo", "/repo"]);
+  assert.deepEqual(writes, [
+    {
+      dir: "/repo",
+      settings: { statusLine: { type: "command", command: "vetinari statusline --base-b64 ZWNobyBtaW5l", refreshInterval: 5 } },
+    },
+  ]);
+  assert.deepEqual(logged, [
+    "Installed the Vetinari status line into .claude/settings.json, wrapping your existing status line (kept as line 1, with the 🏰 campaign line under it).",
+  ]);
+  assert.deepEqual(errored, []);
+  assert.deepEqual(exitCodes, [0]);
+});
+
+test("statusline install honours --run-command, falls back to the default when it is trailing, and wraps the inherited line", async () => {
+  const given = settingsDeps({}, { inherited: "echo user" });
+  await dispatchHost(parseArgs(["statusline", "install", "--run-command", "npx vetinari statusline"]) as HostCommand, given.deps);
+  assert.equal(given.writes[0].settings.statusLine?.command, "npx vetinari statusline --base-b64 ZWNobyB1c2Vy");
+  const trailing = settingsDeps({});
+  await dispatchHost(parseArgs(["statusline", "install", "--run-command"]) as HostCommand, trailing.deps);
+  assert.equal(trailing.writes[0].settings.statusLine?.command, "vetinari statusline");
+});
+
+test("statusline install --dry-run prints the plan and the dry-run note, writing nothing", async () => {
+  const { deps, logged, exitCodes, writes } = settingsDeps({});
+  await dispatchHost(parseArgs(["statusline", "install", "--dry-run"]) as HostCommand, deps);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(logged, ["Installed the Vetinari status line into .claude/settings.json.", "\n(dry run — nothing was written)"]);
+  assert.deepEqual(exitCodes, [0]);
+});
+
+test("statusline install writes nothing when already installed or shadowed by settings.local.json", async () => {
+  const installed = settingsDeps({ statusLine: { type: "command", command: "vetinari statusline" } });
+  await dispatchHost(parseArgs(["statusline", "install"]) as HostCommand, installed.deps);
+  assert.deepEqual(installed.writes, []);
+  assert.deepEqual(installed.logged, ["The Vetinari status line is already installed in .claude/settings.json."]);
+  assert.deepEqual(installed.exitCodes, [0]);
+  const shadowed = settingsDeps({}, { shadowed: true });
+  await dispatchHost(parseArgs(["statusline", "install"]) as HostCommand, shadowed.deps);
+  assert.deepEqual(shadowed.writes, []);
+  assert.match(shadowed.logged[0], /^A statusLine in \.claude\/settings\.local\.json takes precedence/);
+  assert.deepEqual(shadowed.exitCodes, [0]);
+});
+
+test("statusline uninstall restores the wrapped line, prints the plan and exits 0", async () => {
+  const { deps, logged, exitCodes, writes } = settingsDeps({
+    statusLine: { type: "command", command: "vetinari statusline --base-b64 ZWNobyBtaW5l", refreshInterval: 5 },
+  });
+  await dispatchHost(parseArgs(["statusline", "uninstall"]) as HostCommand, deps);
+  assert.deepEqual(writes, [{ dir: "/repo", settings: { statusLine: { type: "command", command: "echo mine", refreshInterval: 5 } } }]);
+  assert.deepEqual(logged, ["Uninstalled the Vetinari status line from .claude/settings.json, restoring your previous status line."]);
+  assert.deepEqual(exitCodes, [0]);
+});
+
+test("statusline uninstall --dry-run prints the plan and the dry-run note, writing nothing; nothing installed writes nothing", async () => {
+  const dry = settingsDeps({ statusLine: { type: "command", command: "vetinari statusline" } });
+  await dispatchHost(parseArgs(["statusline", "uninstall", "--dry-run"]) as HostCommand, dry.deps);
+  assert.deepEqual(dry.writes, []);
+  assert.deepEqual(dry.logged, ["Uninstalled the Vetinari status line from .claude/settings.json.", "\n(dry run — nothing was written)"]);
+  assert.deepEqual(dry.exitCodes, [0]);
+  const none = settingsDeps({});
+  await dispatchHost(parseArgs(["statusline", "uninstall"]) as HostCommand, none.deps);
+  assert.deepEqual(none.writes, []);
+  assert.deepEqual(none.logged, ["No Vetinari status line to uninstall in .claude/settings.json — nothing changed."]);
+  assert.deepEqual(none.exitCodes, [0]);
 });

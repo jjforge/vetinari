@@ -32,19 +32,6 @@ import { readSlowGateLogs } from "./slow-gates.ts";
 import { autoRegister, credentialsExposureWarning, gatewayConfigDir } from "./registry.ts";
 import { liveCampaignPid, projectHasLiveCampaign, resolveHostCeiling, type HostCeiling } from "./lease.ts";
 import { containerShareWeight } from "./config.ts";
-import { runStatusLine } from "./statusline.ts";
-import {
-  computeInstall,
-  computeUninstall,
-  DEFAULT_RUN_COMMAND,
-  describeInstall,
-  describeUninstall,
-  localStatusLineShadows,
-  readInheritedStatusLine,
-  readSettings,
-  SETTINGS_REL,
-  writeSettings,
-} from "./statusline-install.ts";
 
 // One error handler for the whole CLI process — registered before any command work
 // (including the pre-dispatch project-root/config resolution and the host-level modes)
@@ -72,71 +59,17 @@ const argv = process.argv.slice(2);
 const hasCfg = argv[0] === "--config";
 const cfgPath = hasCfg ? argv[1] : undefined;
 const modeArgv = hasCfg ? argv.slice(2) : argv;
-const [mode, ...rest] = modeArgv;
-
-// The Claude Code status bar runs this on every refresh, in any directory, and
-// blanks the line on a non-zero exit — so it must stay lenient (no config here
-// is fine) and never fall through to the strict config load below.
-if (mode === "statusline") {
-  const sub = rest[0];
-
-  // `statusline install|uninstall` edits the project's committed .claude/settings.json,
-  // wrapping (never replacing) any status line already configured there. Pure planner
-  // + edge IO, like init/migrate; runs before the strict config load (a project need
-  // not be a Vetinari project yet to wire the bar).
-  if (sub === "install" || sub === "uninstall") {
-    const dryRun = rest.includes("--dry-run");
-    const rcIdx = rest.indexOf("--run-command");
-    const runCommand = rcIdx >= 0 && rest[rcIdx + 1] ? rest[rcIdx + 1] : DEFAULT_RUN_COMMAND;
-    const dir = process.cwd();
-    const settings = readSettings(dir);
-    // The line the project inherits from ~/.claude/settings.json — wrapped as line 1
-    // when the project has none of its own, so installing does not shadow (and blank
-    // the colours of) the user's configured status line.
-    const inheritedBase = readInheritedStatusLine();
-    // A statusLine in the higher-precedence .claude/settings.local.json owns the
-    // rendered block, so writing here would be inert — the planner turns that into
-    // a warning-and-skip rather than a shadowed write (see docs/operations.md).
-    const shadowedByLocal = localStatusLineShadows(dir);
-    if (sub === "install") {
-      const plan = computeInstall(settings, {
-        runCommand,
-        inheritedBase,
-        shadowedByLocal,
-      });
-      console.log(describeInstall(plan, SETTINGS_REL));
-      if (dryRun) console.log("\n(dry run — nothing was written)");
-      else if (!plan.alreadyInstalled && !plan.shadowedByLocal) writeSettings(dir, plan.settings);
-    } else {
-      const plan = computeUninstall(settings, {
-        inheritedBase,
-        shadowedByLocal,
-      });
-      console.log(describeUninstall(plan, SETTINGS_REL));
-      if (dryRun) console.log("\n(dry run — nothing was written)");
-      else if (plan.wasInstalled) writeSettings(dir, plan.settings);
-    }
-    process.exit(0);
-  }
-
-  // The status bar renderer. An optional `--base-b64` carries the wrapped base
-  // command (a status line that was already configured when we installed), which
-  // install encodes into the command string; we run it for line 1.
-  const bIdx = rest.indexOf("--base-b64");
-  const baseCommand = bIdx >= 0 && rest[bIdx + 1] ? Buffer.from(rest[bIdx + 1], "base64").toString("utf8") : undefined;
-  await runStatusLine(cfgPath, { baseCommand });
-  process.exit(0);
-}
 
 // The host commands routed through `parseArgs` (changelog, registry, host, tidy, gateway,
-// status, init, migrate, install, help and a bare `vetinari`) run here, still before the config load, so they work
-// outside a project; the process exits with the code the handler set once it resolves
+// status, init, migrate, install, statusline, help and a bare `vetinari`) run here, still before the config load, so they work
+// outside a project — `statusline` must, since the Claude Code status bar runs it in any directory and blanks the line on a
+// non-zero exit; the process exits with the code the handler set once it resolves
 // (`host log --tail` and `status` never resolve — they serve until interrupted; the
 // gateway daemon resolves when it stops, a SIGTERM included, so that exit is clean). An unknown mode is a project command:
 // it reaches `dispatch`'s usage refusal after the config load, as before.
 const cmd = parseArgs(modeArgv);
 if (isHostCommand(cmd)) {
-  await dispatchHost(cmd, defaultHostDeps());
+  await dispatchHost(cmd, defaultHostDeps(cfgPath));
   process.exit();
 }
 

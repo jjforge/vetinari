@@ -15,17 +15,7 @@ import {
   GRAFT_SCRIPT,
   STOP_SCRIPT,
 } from "./dashboard-assets.ts";
-import {
-  archiveRowMatches,
-  archiveStatusConfig,
-  buildStatus,
-  buildStatusWithIssueNames,
-  cappedRawRows,
-  event,
-  highlightJsonLine,
-  renderStatusPage,
-  type CampaignStatus,
-} from "./status.ts";
+import { archiveStatusConfig, buildStatus, buildStatusWithIssueNames, event, renderStatusPage, type CampaignStatus } from "./status.ts";
 import { withEnv } from "./test-support.ts";
 
 const cfgFor = (dir: string): ResolvedConfig =>

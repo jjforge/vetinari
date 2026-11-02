@@ -696,7 +696,6 @@ test("renderStatusPage places the live tail between the wave grid and the archiv
   // The pane sits after the #live-region close (so a soft-refresh that swaps live-region
   // never blows away the tail's client state) — i.e. the tail markup follows </div> that
   // closes live-region.
-  const liveRegionClose = html.indexOf("</div>\n");
   const tailAt = html.indexOf("data-live-tail");
   assert.ok(tailAt > -1, "tail is rendered");
   const regionOpen = html.indexOf('id="live-region"');

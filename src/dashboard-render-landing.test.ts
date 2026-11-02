@@ -2,19 +2,8 @@
 // cross-repo event feed (dashboard-render-landing.ts, via the status barrel).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { join } from "node:path";
-import { stateColor, counterColor, STATE_DOT_CSS, LIVE_TAIL_STYLES } from "./dashboard-assets.ts";
-import {
-  event,
-  highlightJsonLine,
-  renderLandingShell,
-  feedFresh,
-  feedKindLabel,
-  feedProjects,
-  feedRowMatches,
-  feedView,
-  followView,
-} from "./status.ts";
+import { stateColor, counterColor, STATE_DOT_CSS } from "./dashboard-assets.ts";
+import { renderLandingShell, feedFresh, feedKindLabel, feedProjects, feedRowMatches, feedView, followView } from "./status.ts";
 
 test("renderLandingShell's card heading shows owner/name, but links and keys on the bare project", () => {
   const html = renderLandingShell(["alpha"]);

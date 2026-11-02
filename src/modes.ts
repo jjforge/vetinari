@@ -23,7 +23,7 @@ import {
   type ChildStart,
   type ChildVerdict,
 } from "./child-run.ts";
-import { clearParked, enqueueOutbound, listParked, type ParkReason } from "./state.ts";
+import { clearParked, enqueueOutbound, listParked } from "./state.ts";
 import { admissionOf } from "./campaign-read.ts";
 import { strandedByConflict, resumeIndex, type StrandedImpact } from "./prune.ts";
 import { normalize } from "./issue-id.ts";

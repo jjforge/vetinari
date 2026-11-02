@@ -1927,7 +1927,7 @@ test("renderStatusPage opens the issue-detail sheet from a parked row too", () =
     html,
     /<a class="parked-card" href="\/\?project=demo" data-issue="102" data-project="demo"><div class="parked-card-title"><span class="parked-issue">#102<\/span> Need a choice\.<\/div>/,
   );
-  assert.match(html, /querySelectorAll\("\.wave-member\[data-issue\], \.parked-card\[data-issue\]"\)/);
+  assert.match(html, /querySelectorAll\("\.wave-member\[data-issue\], \.parked-card\[data-issue\], \.hold-issue\[data-issue\]"\)/);
   assert.match(html, /event\.preventDefault\(\); openIssue\(/);
 });
 test("renderStatusPage omits the parked section entirely when nothing is parked", () => {
@@ -2919,4 +2919,133 @@ test("an archived run's row ends with its base-gate total and its expanded waves
     waveCardHolding(html, "753"),
     /<p class="wave-time-split">7m35s — agent 5m0s · branch gates 1m0s · integration \+ base gate 30s · post-merge 5s<\/p>/,
   );
+});
+
+// The stopped line (#710): the first element inside #live-region, read from `campaignHold`.
+const stoppedLine = (html: string) => /<div id="live-region">(<div class="campaign-hold[^]*?<\/div>)/.exec(html)?.[1];
+
+const seedRedBaseStop = (dir: string) =>
+  seedState(dir, [
+    event("campaign-start", { ts: "2026-11-02T08:00:00.000Z", waves: [["801"], ["802"]], slots: 1 }),
+    event("wave-start", { ts: "2026-11-02T08:01:00.000Z", index: 0, tasks: ["801"] }),
+    event("spawn", { ts: "2026-11-02T08:02:00.000Z", taskId: "801", running: 1, left: 0 }),
+    event("green", { ts: "2026-11-02T08:03:00.000Z", taskId: "801", branch: "agent/801", commits: ["a1"] }),
+    event("merged", { ts: "2026-11-02T08:04:00.000Z", taskId: "801" }),
+    event("wave-done", { ts: "2026-11-02T08:05:00.000Z", index: 0 }),
+    event("wave-start", { ts: "2026-11-02T08:06:00.000Z", index: 1, tasks: ["802"] }),
+    event("spawn", { ts: "2026-11-02T08:07:00.000Z", taskId: "802", running: 1, left: 0 }),
+    event("green", { ts: "2026-11-02T08:08:00.000Z", taskId: "802", branch: "agent/802", commits: ["b1"] }),
+    event("merged", { ts: "2026-11-02T08:09:00.000Z", taskId: "802" }),
+    event("campaign-parked", {
+      ts: "2026-11-02T08:10:00.000Z",
+      index: 1,
+      reason: "red-base",
+      detail: "gate npm test failed\nnot ok 3 - parses config\nnot ok 7 - renders page",
+    }),
+  ]);
+
+test("the project page says a red-base campaign stopped, at which wave, why, the move, and the gate detail (#710)", () => {
+  const dir = join(tmpdir(), `vetinari-hold-redbase-${Date.now()}`);
+  seedRedBaseStop(dir);
+  const line = stoppedLine(renderStatusPage(buildStatus(cfgFor(dir), { liveness: "dead" })));
+  assert.ok(line, "the stopped line is the first element inside #live-region");
+  assert.match(line, /red-base/);
+  assert.match(line, /wave 2\b/);
+  assert.match(line, /Fix forward on the base, then vetinari redrive\./);
+  assert.doesNotMatch(line, /`/);
+  assert.match(
+    line,
+    /<details[^>]*><summary>gate npm test failed<\/summary>[^]*not ok 3 - parses config\nnot ok 7 - renders page[^]*<\/details>/,
+  );
+});
+
+test("a stopped campaign with a one-line stop detail shows it with nothing to expand (#710)", () => {
+  const dir = join(tmpdir(), `vetinari-hold-stopped-${Date.now()}`);
+  seedState(dir, [
+    event("campaign-start", { ts: "2026-11-02T08:00:00.000Z", waves: [["811"], ["812"]], slots: 1 }),
+    event("wave-start", { ts: "2026-11-02T08:01:00.000Z", index: 0, tasks: ["811"] }),
+    event("spawn", { ts: "2026-11-02T08:02:00.000Z", taskId: "811", running: 1, left: 0 }),
+    event("green", { ts: "2026-11-02T08:03:00.000Z", taskId: "811", branch: "agent/811", commits: ["a1"] }),
+    event("merged", { ts: "2026-11-02T08:04:00.000Z", taskId: "811" }),
+    event("wave-done", { ts: "2026-11-02T08:05:00.000Z", index: 0 }),
+    event("campaign-parked", { ts: "2026-11-02T08:06:00.000Z", index: 1, reason: "stopped", detail: "stopped by vetinari stop" }),
+  ]);
+  const line = stoppedLine(renderStatusPage(buildStatus(cfgFor(dir), { liveness: "dead" })));
+  assert.ok(line, "the stopped line renders");
+  assert.match(line, /stopped at wave 2\b/);
+  assert.match(line, /vetinari redrive to resume it\./);
+  assert.match(line, /stopped by vetinari stop/);
+  assert.doesNotMatch(line, /<details/);
+});
+
+test("a failed merge campaign names each failed issue, its cause, its error line and its move (#710)", () => {
+  const dir = join(tmpdir(), `vetinari-hold-failed-${Date.now()}`);
+  seedState(dir, [
+    event("campaign-start", { ts: "2026-11-02T08:00:00.000Z", waves: [["821"]], slots: 1 }),
+    event("wave-start", { ts: "2026-11-02T08:01:00.000Z", index: 0, tasks: ["821"] }),
+    event("spawn", { ts: "2026-11-02T08:02:00.000Z", taskId: "821", running: 1, left: 0 }),
+    event("green", { ts: "2026-11-02T08:03:00.000Z", taskId: "821", branch: "agent/821", commits: ["a1"] }),
+    event("failed", { ts: "2026-11-02T08:04:00.000Z", taskId: "821", detail: "Updating 1a2b..3c4d\nerror: Your local changes…" }),
+    event("campaign-failed", { ts: "2026-11-02T08:05:00.000Z", index: 0, detail: "821 failed" }),
+  ]);
+  const line = stoppedLine(renderStatusPage(buildStatus(cfgFor(dir), { liveness: "dead" })));
+  assert.ok(line, "the stopped line renders");
+  assert.match(line, /failed at wave 1\b/);
+  assert.match(line, /<a class="hold-issue" href="\/\?project=demo" data-issue="821" data-project="demo">#821<\/a>/);
+  assert.match(line, /\(merge\)/);
+  assert.match(
+    line,
+    /<details[^>]*><summary>error: Your local changes…<\/summary>[^]*Updating 1a2b\.\.3c4d\nerror: Your local changes…[^]*<\/details>/,
+  );
+  assert.doesNotMatch(line, /#821 failed/);
+  assert.match(line, /Fix the checkout, then vetinari redrive\./);
+});
+
+test("a conflict stop links each holding issue to its sheet, wired like a parked card (#710)", () => {
+  const dir = join(tmpdir(), `vetinari-hold-conflict-${Date.now()}`);
+  seedState(dir, [
+    event("campaign-start", { ts: "2026-11-02T08:00:00.000Z", waves: [["831", "832"]], slots: 2 }),
+    event("wave-start", { ts: "2026-11-02T08:01:00.000Z", index: 0, tasks: ["831", "832"] }),
+    event("spawn", { ts: "2026-11-02T08:02:00.000Z", taskId: "831", running: 1, left: 1 }),
+    event("spawn", { ts: "2026-11-02T08:02:01.000Z", taskId: "832", running: 2, left: 0 }),
+    event("green", { ts: "2026-11-02T08:03:00.000Z", taskId: "831", branch: "agent/831", commits: ["a1"] }),
+    event("green", { ts: "2026-11-02T08:03:01.000Z", taskId: "832", branch: "agent/832", commits: ["b1"] }),
+    event("parked", { ts: "2026-11-02T08:04:00.000Z", taskId: "831", reason: "conflict", detail: "CONFLICT (content): a.ts" }),
+    event("parked", { ts: "2026-11-02T08:04:01.000Z", taskId: "832", reason: "conflict", detail: "CONFLICT (content): b.ts" }),
+    event("campaign-parked", { ts: "2026-11-02T08:05:00.000Z", index: 0, reason: "conflict" }),
+  ]);
+  const html = renderStatusPage(buildStatus(cfgFor(dir), { liveness: "dead" }));
+  const line = stoppedLine(html);
+  assert.ok(line, "the stopped line renders");
+  assert.match(line, /conflict at wave 1\b/);
+  for (const id of ["831", "832"])
+    assert.match(line, new RegExp(`<a class="hold-issue" href="/\\?project=demo" data-issue="${id}" data-project="demo">#${id}</a>`));
+  assert.match(html, /querySelectorAll\("\.wave-member\[data-issue\], \.parked-card\[data-issue\], \.hold-issue\[data-issue\]"\)/);
+});
+
+test("the stopped line numbers the held wave over every display wave, a pruned one included (#710)", () => {
+  // `[[A], [B], [C]]`: the prune of A empties display wave 1, so the loop-facing waves are
+  // `[[B], [C]]` and the park's `index: 1` is C — display wave 3.
+  const dir = join(tmpdir(), `vetinari-hold-wavenum-${Date.now()}`);
+  seedState(dir, [
+    event("campaign-start", { ts: "2026-11-02T08:00:00.000Z", waves: [["841"], ["842"], ["843"]], slots: 1 }),
+    event("prune", { ts: "2026-11-02T08:00:30.000Z", target: "841", removed: ["841"], dropped: [] }),
+    event("wave-start", { ts: "2026-11-02T08:01:00.000Z", index: 0, tasks: ["842"] }),
+    event("spawn", { ts: "2026-11-02T08:02:00.000Z", taskId: "842", running: 1, left: 0 }),
+    event("green", { ts: "2026-11-02T08:03:00.000Z", taskId: "842", branch: "agent/842", commits: ["a1"] }),
+    event("merged", { ts: "2026-11-02T08:04:00.000Z", taskId: "842" }),
+    event("wave-done", { ts: "2026-11-02T08:05:00.000Z", index: 0 }),
+    event("campaign-parked", { ts: "2026-11-02T08:06:00.000Z", index: 1, reason: "stopped" }),
+  ]);
+  const line = stoppedLine(renderStatusPage(buildStatus(cfgFor(dir), { liveness: "dead" })));
+  assert.ok(line, "the stopped line renders");
+  assert.match(line, /stopped at wave 3\b/);
+});
+
+test("a live lease shows no stopped line; an absent one shows it (#710)", () => {
+  const dir = join(tmpdir(), `vetinari-hold-lease-${Date.now()}`);
+  seedRedBaseStop(dir);
+  assert.equal(stoppedLine(renderStatusPage(buildStatus(cfgFor(dir), { liveness: "dead" }), { leaseLive: true })), undefined);
+  assert.doesNotMatch(renderStatusPage(buildStatus(cfgFor(dir), { liveness: "dead" }), { leaseLive: true }), /class="campaign-hold/);
+  assert.ok(stoppedLine(renderStatusPage(buildStatus(cfgFor(dir), { liveness: "dead" }), {})));
 });

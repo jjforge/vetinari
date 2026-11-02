@@ -40,6 +40,7 @@ import {
   renderTopBar,
 } from "./dashboard-render.ts";
 import { hasConflict, isPrunable, issueDetailSheetMarkup, renderConflictNote, renderGraftInline } from "./dashboard-render-issue.ts";
+import { campaignHold } from "./park-reasons.ts";
 
 const chipTitle = (issue: StatusIssue) => [issue.name, issue.detail].filter(Boolean).join("\n");
 
@@ -100,6 +101,56 @@ export const renderStopControl = (status: CampaignStatus, gate: { allowed: boole
   const dialog = `<dialog class="stop-dialog" data-stop-dialog><p class="stop-dialog-text">${text}</p><form method="post" action="/stop" class="stop-dialog-actions" data-stop-form><input type="hidden" name="project" value="${escapeHtml(status.project)}" /><button type="button" class="stop-cancel" data-stop-cancel autofocus>Cancel</button>${graceful}<button type="submit" class="stop-now" name="now" value="1" data-stop-now>Stop now</button></form><p class="stop-status" data-stop-status role="status" hidden></p></dialog>`;
   const note = pending ? `<span class="stop-pending">stop pending: finishing wave ${wave}</span>` : "";
   return `<div class="stop-control">${openBtn}${note}${dialog}</div>`;
+};
+
+/** A `campaignHold` move as the page shows it: backticks removed, as the issue sheet's park notice does. */
+const holdMove = (move: string) => escapeHtml(move.split("`").join(""));
+
+/** A detail as one line, or — when it runs longer — a `<details>` whose `<summary>` is `summary` over `body`. */
+const holdDetail = (summary: string, body: string, multiline: boolean) =>
+  multiline
+    ? `<details class="campaign-hold-detail"><summary>${escapeHtml(summary)}</summary><pre>${escapeHtml(body)}</pre></details>`
+    : `<span class="campaign-hold-detail">${escapeHtml(summary)}</span>`;
+
+/** A holding issue's sheet link — the same trigger and encoding as a parked card's. */
+const holdIssueLink = (project: string, id: string) =>
+  `<a class="hold-issue" href="/?project=${encodeURIComponent(project)}" data-issue="${escapeHtml(id)}" data-project="${escapeHtml(project)}">#${escapeHtml(id)}</a>`;
+
+/**
+ * The stopped line (#710): that the campaign is stopped, which wave holds it, why, and the move
+ * that resumes it — read from {@link campaignHold} over the status, with liveness off the page's
+ * live-lease probe (absent reads as not live). Nothing when the campaign is not stopped.
+ */
+const renderCampaignHold = (status: CampaignStatus, leaseLive: boolean) => {
+  const hold = campaignHold({
+    waves: status.waves.map((wave) => ({
+      status: wave.status,
+      reason: wave.reason,
+      pruned: wave.pruned,
+      issues: wave.issues.map((issue) => ({
+        id: issue.issueNumber,
+        status: issue.status,
+        reason: issue.reason,
+        cause: issue.cause,
+        failedDetail: issue.failedDetail,
+      })),
+    })),
+    liveness: leaseLive ? "live" : "dead",
+    stopDetail: status.stopDetail,
+  });
+  if (!hold) return "";
+  if (hold.state === "failed") {
+    // `detailLine` is the first `error:`/`fatal:` line, not always the first, so the body shows the whole detail.
+    const failures = hold.failed.map((f) => {
+      const detail = f.detailLine ? ` ${holdDetail(f.detailLine, f.detail ?? f.detailLine, (f.detail ?? "").includes("\n"))}` : "";
+      return `<li>${holdIssueLink(status.project, f.id)} (${escapeHtml(f.cause)})${detail} — <span class="campaign-hold-move">${holdMove(f.move)}</span></li>`;
+    });
+    return `<div class="campaign-hold failed"><strong>Campaign stopped</strong> · failed at wave ${hold.wave}<ul class="campaign-hold-failures">${failures.join("")}</ul></div>`;
+  }
+  const [first = "", ...rest] = (hold.detail ?? "").split("\n");
+  const detail = first.trim() ? ` ${holdDetail(first, rest.join("\n"), rest.length > 0)}` : "";
+  const holding = hold.holding.length ? ` · holding ${hold.holding.map((id) => holdIssueLink(status.project, id)).join(", ")}` : "";
+  return `<div class="campaign-hold parked"><strong>Campaign stopped</strong> · ${escapeHtml(hold.reason)} at wave ${hold.wave} — <span class="campaign-hold-move">${holdMove(hold.move)}</span>${holding}${detail}</div>`;
 };
 
 /**
@@ -669,6 +720,13 @@ ${ISSUE_DETAIL_SHEET_STYLES}
   /* The merge-conflict note (#171) is informational only — same amber edge, no action. */
   .conflict-note { background: var(--color-card); border: 1px solid var(--color-secondary); border-left: 3px solid var(--color-yellow); border-radius: var(--border-radius-medium); padding: .8rem 1rem; margin: 1rem 0; color: var(--color-text-light); box-shadow: 0 8px 22px #0004; }
   .conflict-note code { color: var(--color-text); }
+  .campaign-hold { background: var(--color-card); border: 1px solid var(--color-secondary); border-left: 3px solid var(--color-yellow); border-radius: var(--border-radius-medium); padding: .8rem 1rem; margin: 1rem 0; color: var(--color-text-light); }
+  .campaign-hold.failed { border-left-color: var(--color-red); }
+  .campaign-hold strong { color: var(--color-text); }
+  .campaign-hold ul { margin: .4rem 0 0; padding-left: 1.2rem; }
+  .campaign-hold details { margin-top: .35rem; }
+  .campaign-hold pre { white-space: pre-wrap; margin: .35rem 0 0; font-size: .82rem; }
+  .hold-issue { color: var(--color-text); }
   /* The Graft affordance (1a, #202): a quiet input riding the campaign summary line,
      pushed to the right so the meta text keeps the left. Unobtrusive at rest — a dim
      placeholder and a greyed button — it wakes to the teal product accent once ids are
@@ -739,7 +797,7 @@ ${ISSUE_DETAIL_SHEET_STYLES}
 </head>
 <body>
 ${renderTopBar(opts.projects?.length ? renderRepoDropdown(opts.projects, opts.selected ?? status.project) : `<h1>${escapeHtml(status.project)}</h1>`, renderHostLog())}
-<div id="live-region">${
+<div id="live-region">${renderCampaignHold(status, Boolean(opts.leaseLive))}${
   // The merge-conflict note is an aggregated-page affordance (the same `prune` page option
   // gates the interactive shell-out affordances), gated on the conflict state so it appears
   // only when there is a held conflict to act on.
@@ -920,11 +978,11 @@ ${ARCHIVE_LIST_SCRIPT}
   // out with them). Idempotent by construction — each call rebinds only current nodes.
   function wireLiveRegion() {
     for (const waited of document.querySelectorAll(".parked-waited[data-parked-at]")) waited.textContent = fmtWaited(waited.dataset.parkedAt);
-    // A live wave-member row and a parked card both open the sheet, carrying their
-    // issue+project. The parked card is an <a> with a no-JS href, so its click is
+    // A live wave-member row, a parked card and a stopped line's holding-issue link all open the
+    // sheet, carrying their issue+project. The card and the link are <a>s with a no-JS href, so a click is
     // prevented before the sheet opens; a member row is a button, where preventDefault
     // is harmless.
-    document.querySelectorAll(".wave-member[data-issue], .parked-card[data-issue]").forEach((el) =>
+    document.querySelectorAll(".wave-member[data-issue], .parked-card[data-issue], .hold-issue[data-issue]").forEach((el) =>
       el.addEventListener("click", (event) => { event.preventDefault(); openIssue(el.dataset.project, el.dataset.issue, el.dataset.prunable === "1", el.dataset.run); }));
     // Closed- and pruned-wave toggles: each chip reveals/hides its own wave card. The set of
     // open waves is persisted per project (one set per bar) so a soft-refresh — which

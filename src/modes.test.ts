@@ -2509,6 +2509,53 @@ test("a drain that fails clears its slot poll — nothing is admitted into the r
   assert.equal(readLeases(host.configDir).find((l) => l.project === cfg.project)?.want, 0, "the wave's demand stays at 0");
 });
 
+test("a drain that fails admits nothing when a still-running sibling exits afterwards — it only frees its own slot", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const dir = mkdtempSync(join(tmpdir(), "vetinari-queue-fail-sibling-"));
+  const base = harnessCfg(dir);
+  const boom = new Error("log write failed");
+  // The bookkeeping throws on 101's `failed` row only, failing the drain while 102 still runs.
+  const cfg: ResolvedConfig = {
+    ...base,
+    log: {
+      ...base.log,
+      log: (event: string, data?: Record<string, unknown>) => {
+        if (event === "failed" && data?.taskId === "101") throw boom;
+        base.log.log(event, data);
+      },
+    } as ResolvedConfig["log"],
+  };
+  // Ceiling 2: 101 and 102 run together, 103 waits queued behind them.
+  const host: HostCeiling = { configDir: join(dir, "host"), ceiling: 2, weight: 1 };
+  const spawns: string[] = [];
+  let release102: (code: number) => void = () => {};
+  const spawnRun: RunSpawner = (taskId) => {
+    spawns.push(taskId);
+    if (taskId === "101") return Promise.resolve(1);
+    if (taskId === "102") return new Promise<number>((resolve) => (release102 = resolve));
+    return new Promise<number>(() => {});
+  };
+
+  const error = await silenceConsole(() => queue(cfg, ["101", "102", "103"], host, undefined, spawnRun)).then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  assert.equal(error, boom, "the drain rejects with the bookkeeping's error");
+  const spawnRows = () => readEventLog(base).filter((e) => e.event === "spawn").length;
+  const spawnsAtReject = spawnRows();
+
+  release102(0);
+  for (let i = 0; i < 3; i++) await tick();
+  for (let i = 0; i < 5; i++) {
+    t.mock.timers.tick(1000);
+    await tick();
+  }
+
+  assert.deepEqual(spawns, ["101", "102"], "103 never spawned after the drain rejected");
+  assert.equal(spawnRows(), spawnsAtReject, "no spawn row logged after the drain rejected");
+  assert.equal(readLeases(host.configDir).find((l) => l.project === cfg.project)?.want, 0, "the wave's demand stays at 0");
+});
+
 test("a child killed by a signal with no stop requested is still a failure, named by the signal (#464)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "vetinari-queue-sigkill-"));
   const cfg = harnessCfg(dir);

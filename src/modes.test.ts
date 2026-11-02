@@ -2423,7 +2423,7 @@ test("an answered park re-admitted mid-drain spawns without the conflict prompt 
 // Drive `queue` so member 102 parks with a record while sibling 101 runs, then `meanwhile` acts on
 // that record before 101 exits and drives the re-admit check; resolves to the drain's settlement.
 const queueParkedWhileSiblingRuns = async (t: TestContext, cfg: ResolvedConfig, meanwhile: () => void) => {
-  // The slot poll is mocked: a drain that fails leaves it armed, and a real one would keep the run alive.
+  // The slot poll is mocked: a drain clears it when it settles, and a real one would hold the test open while armed.
   t.mock.timers.enable({ apis: ["setInterval"] });
   const host: HostCeiling = { configDir: join(cfg.stateDir, "host"), ceiling: 4, weight: 1 };
   let release101!: (code: number) => void;
@@ -2465,6 +2465,48 @@ test("a torn parked record for a parked member fails the mid-drain re-admit chec
   assert.match(error.message, /parked record .*102\.json is unreadable/);
   assert.deepEqual(spawns, ["101", "102"], "nothing re-admitted on a record it could not read");
   assert.equal(readFileSync(path, "utf8"), '{"taskId": "10', "the torn record is untouched");
+});
+
+test("a drain that fails clears its slot poll — nothing is admitted into the rejected wave on later ticks", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const dir = mkdtempSync(join(tmpdir(), "vetinari-queue-fail-poll-"));
+  const base = harnessCfg(dir);
+  const boom = new Error("log write failed");
+  // The bookkeeping throws on 101's `failed` row, failing the drain while 102 is still queued.
+  const cfg: ResolvedConfig = {
+    ...base,
+    log: {
+      ...base.log,
+      log: (event: string, data?: Record<string, unknown>) => {
+        if (event === "failed") throw boom;
+        base.log.log(event, data);
+      },
+    } as ResolvedConfig["log"],
+  };
+  // Ceiling 1: 102 waits for 101's slot, so the slot poll is armed.
+  const host: HostCeiling = { configDir: join(dir, "host"), ceiling: 1, weight: 1 };
+  const spawns: string[] = [];
+  const spawnRun: RunSpawner = (taskId) => {
+    spawns.push(taskId);
+    return taskId === "101" ? Promise.resolve(1) : new Promise<number>(() => {});
+  };
+
+  const error = await silenceConsole(() => queue(cfg, ["101", "102"], host, undefined, spawnRun)).then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  assert.equal(error, boom, "the drain rejects with the bookkeeping's error");
+  const spawnRows = () => readEventLog(base).filter((e) => e.event === "spawn").length;
+  const spawnsAtReject = spawnRows();
+
+  for (let i = 0; i < 5; i++) {
+    t.mock.timers.tick(1000);
+    await tick();
+  }
+
+  assert.deepEqual(spawns, ["101"], "102 never spawned after the drain rejected");
+  assert.equal(spawnRows(), spawnsAtReject, "no spawn row logged after the drain rejected");
+  assert.equal(readLeases(host.configDir).find((l) => l.project === cfg.project)?.want, 0, "the wave's demand stays at 0");
 });
 
 test("a child killed by a signal with no stop requested is still a failure, named by the signal (#464)", async () => {

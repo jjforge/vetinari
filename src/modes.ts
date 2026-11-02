@@ -496,6 +496,9 @@ export async function queue(
   try {
     await new Promise<void>((done, fail) => {
       let poll: ReturnType<typeof setInterval> | undefined;
+      // Set once the drain has rejected: a sibling still running then exits into a dead wave, so
+      // its bookkeeping frees its own slot and logs its outcome, but `fill` admits nothing more.
+      let settled = false;
       const stopPoll = () => {
         if (poll) {
           clearInterval(poll);
@@ -519,6 +522,7 @@ export async function queue(
         }
       };
       const fill = () => {
+        if (settled) return;
         // A `--now` stop spawns nothing more: no re-admit, and the still-queued members stay unspawned.
         if (halted()) pending.length = 0;
         else readmit();
@@ -563,6 +567,7 @@ export async function queue(
             // A throw in the bookkeeping itself fails the drain rather than going unhandled, and
             // clears the slot poll first so no later tick admits work into the rejected wave.
             .catch((err: unknown) => {
+              settled = true;
               stopPoll();
               fail(err);
             });

@@ -9,15 +9,17 @@
  * shape `gateway-service.ts` already uses (`gatewayServiceArgv` + a `runGatewayService`
  * over an injected `IO`).
  *
- * The host-level modes that must run BEFORE the strict config load (init, migrate,
- * gateway, host, status, registry, tidy, changelog, statusline) stay inline in
- * `cli.mts`: each already delegates to its own tested seam. This module owns only the
- * post-config `switch`.
+ * `parseArgs` also parses the host commands that must run BEFORE the strict config
+ * load (changelog, registry, host, help and a bare `vetinari`); `dispatchHost`
+ * (`cli-host.ts`) runs those, and `dispatch` owns only the post-config `switch`. The
+ * other host-level modes (init, migrate, install, gateway, status, tidy, statusline)
+ * still run inline in `cli.mts`.
  */
 import { resolve } from "node:path";
 import type { ResolvedConfig } from "./config.ts";
 import { ANSWER_SOURCE_ENV_VAR, parseAgentFlags, parseAnswerSource } from "./config.ts";
 import { renderUsage } from "./help.ts";
+import type { HostCommand } from "./cli-host.ts";
 import type { HostCeiling, liveCampaignPid, projectHasLiveCampaign } from "./lease.ts";
 import { DOCKERFILE, staleImageWarning } from "./modes.ts";
 import type { build, baseline, campaign, tgTest, requireTelegram, readImageFreshness } from "./modes.ts";
@@ -102,8 +104,8 @@ const parkHoldOf = (reduced: ReducedCampaign, lifecycle: (id: string) => IssueLi
 
 /**
  * One command form, discriminated on `kind`. `parseArgs` maps each subcommand of the
- * post-config family to exactly one of these; anything else (an unknown or garbage
- * mode) becomes `usage`.
+ * post-config family, and each host command `dispatchHost` runs, to exactly one of
+ * these; anything else (an unknown or garbage mode) becomes `usage`.
  */
 export type Command =
   | { kind: "build"; baseline: boolean }
@@ -135,23 +137,58 @@ export type Command =
   | { kind: "clear" }
   | { kind: "tgTest" }
   | { kind: "tgConnect"; token?: string; chat?: string; noVerify: boolean; force: boolean }
+  | { kind: "changelog"; collect: boolean; title?: string }
+  | { kind: "registry"; remove: boolean; name?: string }
+  | { kind: "host"; log: boolean; limit?: string; follow: boolean; json: boolean }
   | { kind: "help" }
-  | { kind: "usage" };
+  // `missing` marks a bare `vetinari` (no mode), which `dispatchHost` refuses before the
+  // config load; an unknown mode carries no marker and reaches `dispatch` after it.
+  | { kind: "usage"; missing?: true };
+
+/** The commands `dispatch` routes after the config load: every `Command` that is not a host command. */
+export type ProjectCommand = Exclude<Command, HostCommand>;
 
 /**
- * Parse the post-config argv (`[mode, ...rest]`, already stripped of the global
- * `--config` option) into a `Command`. Pure: no IO, no `process`, no throw — an
- * unknown or empty mode maps to `usage`, and a required-positional check that the
- * old switch threw on is deferred to `dispatch` so its exact message is preserved.
+ * A flag's raw value for a host command (the host-command seam rule): the token after
+ * a present flag, or `""` when the flag is the last token; `undefined` only when it is
+ * absent. The handler fills the default and refuses a bad value, so `parseArgs` stays
+ * pure and never throws.
+ */
+const rawHostFlag = (args: string[], flag: string): string | undefined => {
+  const i = args.indexOf(flag);
+  return i < 0 ? undefined : (args[i + 1] ?? "");
+};
+
+/**
+ * Parse the argv (`[mode, ...rest]`, already stripped of the global `--config`
+ * option) into a `Command`. Pure: no IO, no `process`, no throw — an unknown mode maps
+ * to `usage` and an empty one to `usage` marked `missing`, and a required-positional
+ * check that the old switch threw on is deferred to the handler so its exact message is
+ * preserved.
  */
 export function parseArgs(argv: string[]): Command {
   const [mode, ...rest] = argv;
+  if (!mode) return { kind: "usage", missing: true };
   switch (mode) {
     case "--help":
     case "-h":
     case "help":
       // Help is not a refusal (the handler): it prints usage on stdout and exits 0.
       return { kind: "help" };
+    case "changelog":
+      return { kind: "changelog", collect: rest[0] === "collect", title: rawHostFlag(rest, "--title") };
+    case "registry":
+      return { kind: "registry", remove: rest[0] === "remove", name: rest[1] };
+    case "host": {
+      const opts = rest.slice(1);
+      return {
+        kind: "host",
+        log: rest[0] === "log",
+        limit: rawHostFlag(opts, "-n"),
+        follow: opts.includes("--tail") || opts.includes("-f"),
+        json: opts.includes("--json"),
+      };
+    }
     case "build":
       return { kind: "build", baseline: !rest.includes("--no-baseline") };
     case "baseline":
@@ -474,7 +511,7 @@ function refuseIfMountParentsUnwritable(deps: DispatchDeps): void {
  * did the argv work; this owns the effects the old `switch (mode)` welded inline —
  * spawns, archives, exit codes and console output — now all reachable through `deps`.
  */
-export async function dispatch(cmd: Command, deps: DispatchDeps): Promise<void> {
+export async function dispatch(cmd: ProjectCommand, deps: DispatchDeps): Promise<void> {
   const { cfg } = deps;
   switch (cmd.kind) {
     case "build": {
@@ -637,11 +674,6 @@ export async function dispatch(cmd: Command, deps: DispatchDeps): Promise<void> 
         { isTTY: deps.isTTY, ask: deps.ask, send: deps.tgSend, log: deps.log, label: cfg.project },
       );
       if (!result.ok) deps.setExitCode(4);
-      return;
-    }
-    case "help": {
-      // Help is not a refusal: usage on stdout, no exit code set (defaults to 0).
-      deps.log(USAGE);
       return;
     }
     case "usage": {

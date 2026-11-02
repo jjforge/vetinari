@@ -45,7 +45,7 @@ Components and the one job of each:
 
 | Component | Job | Lives in |
 | --- | --- | --- |
-| CLI | parse a mode, load the project config, dispatch | `cli.mts`, `cli-dispatch.ts`, `help.ts` |
+| CLI | parse a mode, run a host command or load the project config, dispatch | `cli.mts`, `cli-dispatch.ts`, `cli-host.ts`, `help.ts` |
 | Run loop | one issue in one container: turn → gate → fix → … → green / parked / failed | `loop.ts`, `gate.ts`, `sandbox.ts` |
 | Planner | selection → dependency layers → file-disjoint waves | `plan.ts`, `fileset.ts`, `prune.ts` |
 | Campaign loop | run waves; integrate; enforce the wave gates; stop or continue; redrive | `modes.ts` |

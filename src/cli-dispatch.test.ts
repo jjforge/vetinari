@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { dispatch, identityLine, parseArgs, type Command, type DispatchDeps } from "./cli-dispatch.ts";
+import { dispatch, identityLine, parseArgs, type Command, type DispatchDeps, type ProjectCommand } from "./cli-dispatch.ts";
+import { isHostCommand } from "./cli-host.ts";
+import { MODES } from "./help.ts";
 import { LiveCampaignRefusal, projectHasLiveCampaign, registerProject } from "./lease.ts";
 import { GraftRejectedError } from "./graft.ts";
 import { Refusal } from "./refusal.ts";
@@ -103,6 +105,13 @@ function makeDeps(overrides: Partial<DispatchDeps> = {}) {
   return { deps, logged, errored, exitCodes, cfg };
 }
 
+/** `parseArgs` for a project command — the commands `dispatch` routes after the config load. */
+function parseProjectArgs(argv: string[]): ProjectCommand {
+  const cmd = parseArgs(argv);
+  assert.ok(!isHostCommand(cmd), `${argv.join(" ")} is a host command, routed by dispatchHost`);
+  return cmd;
+}
+
 test("parseArgs maps `build` to a build command that baselines by default", () => {
   assert.deepEqual(parseArgs(["build"]), { kind: "build", baseline: true });
 });
@@ -148,9 +157,74 @@ test("parseArgs reads tg-connect's --token/--chat (both `--flag value` and `--fl
   });
 });
 
-test("parseArgs maps an unknown mode, and no mode at all, to usage", () => {
+test("parseArgs maps an unknown mode to usage, and no mode at all to usage marked missing", () => {
   assert.deepEqual(parseArgs(["wat"]), { kind: "usage" });
-  assert.deepEqual(parseArgs([]), { kind: "usage" });
+  assert.deepEqual(parseArgs([]), { kind: "usage", missing: true });
+  assert.deepEqual(parseArgs([""]), { kind: "usage", missing: true });
+});
+
+test("parseArgs maps `changelog collect` to a collect with no title (the handler defaults it)", () => {
+  assert.deepEqual(parseArgs(["changelog", "collect"]), { kind: "changelog", collect: true, title: undefined });
+});
+
+test('parseArgs keeps `changelog collect --title`\'s raw value, and "" for a trailing --title', () => {
+  assert.deepEqual(parseArgs(["changelog", "collect", "--title", "Wave 3"]), { kind: "changelog", collect: true, title: "Wave 3" });
+  assert.deepEqual(parseArgs(["changelog", "collect", "--title"]), { kind: "changelog", collect: true, title: "" });
+});
+
+test("parseArgs maps `changelog` without `collect` to a changelog command missing its subcommand", () => {
+  assert.deepEqual(parseArgs(["changelog"]), { kind: "changelog", collect: false, title: undefined });
+  assert.deepEqual(parseArgs(["changelog", "fold"]), { kind: "changelog", collect: false, title: undefined });
+});
+
+test("parseArgs maps `registry remove <name>` to a removal of that pointer", () => {
+  assert.deepEqual(parseArgs(["registry", "remove", "vetinari"]), { kind: "registry", remove: true, name: "vetinari" });
+});
+
+test("parseArgs maps `registry remove` with no name, and `registry` without `remove`, to the registry kind", () => {
+  assert.deepEqual(parseArgs(["registry", "remove"]), { kind: "registry", remove: true, name: undefined });
+  assert.deepEqual(parseArgs(["registry"]), { kind: "registry", remove: false, name: undefined });
+  assert.deepEqual(parseArgs(["registry", "list", "x"]), { kind: "registry", remove: false, name: "x" });
+});
+
+test("parseArgs maps a bare `host log` to a one-shot human read with no count (the handler defaults it)", () => {
+  assert.deepEqual(parseArgs(["host", "log"]), { kind: "host", log: true, limit: undefined, follow: false, json: false });
+});
+
+test("parseArgs reads `host log`'s -n raw value, --tail/-f and --json", () => {
+  assert.deepEqual(parseArgs(["host", "log", "-n", "5", "--tail", "--json"]), {
+    kind: "host",
+    log: true,
+    limit: "5",
+    follow: true,
+    json: true,
+  });
+  assert.deepEqual(parseArgs(["host", "log", "-f", "-n", "x"]), { kind: "host", log: true, limit: "x", follow: true, json: false });
+  assert.deepEqual(parseArgs(["host", "log", "-n"]), { kind: "host", log: true, limit: "", follow: false, json: false });
+});
+
+test("parseArgs maps `host` without `log` to a host command missing its subcommand", () => {
+  assert.deepEqual(parseArgs(["host"]), { kind: "host", log: false, limit: undefined, follow: false, json: false });
+  assert.deepEqual(parseArgs(["host", "tail"]), { kind: "host", log: false, limit: undefined, follow: false, json: false });
+});
+
+// The host commands `src/cli.mts` still routes inline, ahead of `parseArgs` — matched on
+// a command's first word (so `gateway install` is covered by `gateway`). Each ticket that
+// moves one into `dispatchHost` removes its name; the last one deletes the list.
+const STILL_INLINE = ["statusline", "init", "migrate", "install", "gateway", "status", "tidy"];
+
+test("every MODES signature parses to a command — none falls through to the unknown-mode usage", () => {
+  for (const { signature } of MODES) {
+    const words = signature.split(/\s+/);
+    const end = words.findIndex((w) => /^[[<-]/.test(w));
+    const argv = end < 0 ? words : words.slice(0, end);
+    if (STILL_INLINE.includes(argv[0])) continue;
+    const cmd = parseArgs(argv);
+    assert.ok(
+      !(cmd.kind === "usage" && !cmd.missing),
+      `MODES lists \`${signature}\` but parseArgs has no branch for \`${argv.join(" ")}\``,
+    );
+  }
 });
 
 test("parseArgs maps --help, -h and help to the help command", () => {
@@ -629,14 +703,6 @@ test("dispatch usage reports the usage on stderr and sets exit 4 (an unknown mod
   assert.ok(errored.length >= 1, "usage goes to stderr");
   assert.equal(logged.length, 0, "not on stdout");
   assert.deepEqual(exitCodes, [4]);
-});
-
-test("dispatch help prints the usage on stdout and sets no exit code (help is not a refusal)", async () => {
-  const { deps, logged, errored, exitCodes } = makeDeps();
-  await dispatch({ kind: "help" }, deps);
-  assert.ok(logged.length >= 1, "help goes to stdout");
-  assert.equal(errored.length, 0, "not on stderr");
-  assert.deepEqual(exitCodes, [], "help sets no exit code (defaults to 0)");
 });
 
 test("dispatch run selects the agent, archives the leftover, runs the loop, maps green to exit 0", async () => {
@@ -2316,11 +2382,11 @@ const STALE_IMAGE = {
   dockerfileCommitted: new Date("2026-10-04T12:00:00Z"),
 };
 
-const startCommands: [string, Command][] = [
-  ["campaign", parseArgs(["campaign", "101", "--override"])],
-  ["redrive", parseArgs(["redrive"])],
-  ["run", parseArgs(["run", "101"])],
-  ["baseline", parseArgs(["baseline"])],
+const startCommands: [string, ProjectCommand][] = [
+  ["campaign", parseProjectArgs(["campaign", "101", "--override"])],
+  ["redrive", parseProjectArgs(["redrive"])],
+  ["run", parseProjectArgs(["run", "101"])],
+  ["baseline", parseProjectArgs(["baseline"])],
 ];
 
 for (const [name, cmd] of startCommands) {
@@ -2360,7 +2426,7 @@ test("the stale-image warning compares against the newer of the Dockerfile's mti
       dockerfileModified: new Date("2026-10-04T14:00:00Z"),
     }) as unknown as DispatchDeps["readImageFreshness"],
   });
-  await dispatch(parseArgs(["baseline"]), deps);
+  await dispatch(parseProjectArgs(["baseline"]), deps);
   assert.ok(
     errored.some((e) => /vetinari build/.test(e) && /2026-10-04T14:00:00/.test(e)),
     errored.join("\n"),
@@ -2371,14 +2437,14 @@ test("a missing image or a failed inspect prints no stale-image warning (#444)",
   const { deps, errored } = makeDeps({
     readImageFreshness: spy({ ...STALE_IMAGE, imageCreated: undefined }) as unknown as DispatchDeps["readImageFreshness"],
   });
-  await dispatch(parseArgs(["baseline"]), deps);
+  await dispatch(parseProjectArgs(["baseline"]), deps);
   assert.ok(!errored.some((e) => /vetinari build/.test(e)));
 });
 
 test("a campaign child `run` never prints the stale-image warning — the campaign printed it once (#444)", async () => {
   const freshness = spy(STALE_IMAGE) as unknown as DispatchDeps["readImageFreshness"];
   const { deps, errored } = makeDeps({ isCampaignChild: true, readImageFreshness: freshness });
-  await dispatch(parseArgs(["run", "101"]), deps);
+  await dispatch(parseProjectArgs(["run", "101"]), deps);
   assert.ok(!errored.some((e) => /vetinari build/.test(e)), errored.join("\n"));
 });
 
@@ -2403,8 +2469,8 @@ for (const [name, cmd] of startCommands) {
 
 test("a campaign child `run` and `campaign --dry-run` never check credentials exposure (#563)", async () => {
   for (const [cmd, child] of [
-    [parseArgs(["run", "101"]), true],
-    [parseArgs(["campaign", "101", "--override", "--dry-run"]), false],
+    [parseProjectArgs(["run", "101"]), true],
+    [parseProjectArgs(["campaign", "101", "--override", "--dry-run"]), false],
   ] as const) {
     const exposure = spy(EXPOSED);
     const { deps, errored } = makeDeps({
@@ -2420,7 +2486,7 @@ test("a campaign child `run` and `campaign --dry-run` never check credentials ex
 
 test("no credentials warning prints when no file is exposed (#563)", async () => {
   const { deps, errored } = makeDeps();
-  await dispatch(parseArgs(["baseline"]), deps);
+  await dispatch(parseProjectArgs(["baseline"]), deps);
   assert.deepEqual(errored, []);
 });
 
@@ -2480,7 +2546,7 @@ test("dispatch run proceeds silently when every mount parent is agent-owned in t
   );
   const { deps, errored } = makeDeps({ readMountParentOwners: probe as unknown as DispatchDeps["readMountParentOwners"] });
   const d = withMounts(deps, [goModMount, { hostPath: "/cache/sum", sandboxPath: "/home/agent/go/pkg/sumdb" }]);
-  await dispatch(parseArgs(["run", "101"]), d);
+  await dispatch(parseProjectArgs(["run", "101"]), d);
   assert.deepEqual(probe.calls, [["img", ["/home/agent/go", "/home/agent/go/pkg"]]]);
   assert.equal((d.runLoop as unknown as { calls: unknown[] }).calls.length, 1);
   assert.deepEqual(errored, []);
@@ -2489,7 +2555,7 @@ test("dispatch run proceeds silently when every mount parent is agent-owned in t
 test("dispatch run proceeds when the mount-parent probe could not run — a failed probe never refuses (#512)", async () => {
   const { deps, errored } = makeDeps({ readMountParentOwners: spy(undefined) as unknown as DispatchDeps["readMountParentOwners"] });
   const d = withMounts(deps, [goModMount]);
-  await dispatch(parseArgs(["run", "101"]), d);
+  await dispatch(parseProjectArgs(["run", "101"]), d);
   assert.equal((d.runLoop as unknown as { calls: unknown[] }).calls.length, 1);
   assert.deepEqual(errored, []);
 });
@@ -2497,7 +2563,7 @@ test("dispatch run proceeds when the mount-parent probe could not run — a fail
 test("dispatch run never probes the image when no mount sits under /home/agent (#512)", async () => {
   const probe = spy(new Map());
   const { deps } = makeDeps({ readMountParentOwners: probe as unknown as DispatchDeps["readMountParentOwners"] });
-  await dispatch(parseArgs(["run", "101"]), withMounts(deps, [{ hostPath: "/c", sandboxPath: "/opt/cache" }]));
-  await dispatch(parseArgs(["run", "101"]), withMounts(deps, undefined));
+  await dispatch(parseProjectArgs(["run", "101"]), withMounts(deps, [{ hostPath: "/c", sandboxPath: "/opt/cache" }]));
+  await dispatch(parseProjectArgs(["run", "101"]), withMounts(deps, undefined));
   assert.deepEqual(probe.calls, []);
 });

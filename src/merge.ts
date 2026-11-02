@@ -121,10 +121,9 @@ export interface IntegrateResult {
    * banked greens, or a green a human hand-merged onto the base (design §7). Each is logged
    * `merged` (so the reducer marks it completed and clears any conflict hold) but is kept OUT
    * of `merged`: no second merge commit is made. This is the redrive's "skipped as already
-   * merged" set the caller counts. Optional so a test stub that never re-enters a wave may
-   * omit it (absent reads as none).
+   * merged" set the caller counts. Always set, empty when none.
    */
-  alreadyMerged?: string[];
+  alreadyMerged: string[];
   /**
    * Greens whose merge collided with the base (design §6). A conflict is attributable — git
    * blames one branch — so only that merge is aborted, its branch, worktree and agent session
@@ -135,10 +134,10 @@ export interface IntegrateResult {
   /**
    * Greens whose merge failed with no unmerged paths — a dirty tree, a held `index.lock`, any
    * other merge failure (design §6). Not a conflict, so never retried or parked: each is logged
-   * `failed` with the merge output and its wave resolves as for any failed member. Optional so a
-   * test stub may omit it (absent reads as none).
+   * `failed` with the merge output and its wave resolves as for any failed member. Always set,
+   * empty when none.
    */
-  mergeFailed?: string[];
+  mergeFailed: string[];
   /**
    * Set when the merged base gated red — the emergent, unattributable failure (each
    * green passed alone, together they are red). No branch is to blame, so the wave is

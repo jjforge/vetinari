@@ -50,6 +50,7 @@ Components and the one job of each:
 | Planner | selection → dependency layers → file-disjoint waves | `plan.ts`, `fileset.ts`, `prune.ts` |
 | Campaign loop | run waves; integrate; enforce the wave gates; stop or continue; redrive | `modes.ts` |
 | Integrator | merge greens one by one; gate the merged base; post-merge hooks | `merge.ts` |
+| Wave integration | a wave's whole integration: first pass, the one conflict retry, the late-answer re-admit, conflict parks, merge failures | `wave-integration.ts` |
 | State store | event log, parked records, outbox, archive | `event-log.ts`, `state.ts`, `archive.ts` |
 | Reducer | event log → issue / wave / campaign / card state — one fold, used everywhere | `campaign-fold.ts` (`reduceCampaign`) |
 | Host registry + lease | project pointers; the container-count lease | `registry.ts`, `lease.ts` |

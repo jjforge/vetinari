@@ -72,7 +72,7 @@ export const hostLogger = (): Logger => fileLogger(hostLogTarget());
  */
 export function readHostLog(limit?: number): OrchestratorEvent[] {
   const rows = readEventLog({ logFile: hostLogTarget() });
-  const bounded = limit === undefined ? rows : rows.slice(-limit);
+  const bounded = limit === undefined ? rows : limit === 0 ? [] : rows.slice(-limit);
   return bounded.slice().reverse();
 }
 
@@ -86,7 +86,7 @@ export function readHostLogLines(limit?: number): string[] {
   const target = hostLogTarget();
   if (!existsSync(target)) return [];
   const lines = readFileSync(target, "utf8").split("\n").filter(Boolean);
-  return limit === undefined ? lines : lines.slice(-limit);
+  return limit === undefined ? lines : limit === 0 ? [] : lines.slice(-limit);
 }
 
 /**

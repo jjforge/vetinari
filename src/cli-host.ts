@@ -381,7 +381,7 @@ async function hostLog(cmd: Extract<Command, { kind: "host" }>, deps: HostDeps):
   // rotation across a restart) rebaselines rather than re-emitting.
   const backlog = deps.readHostLogLines();
   let seen = backlog.length;
-  emitLines(limit >= backlog.length ? backlog : backlog.slice(-limit));
+  emitLines(limit === 0 ? [] : backlog.slice(-limit));
   await deps.watchHostLog(() => {
     const lines = deps.readHostLogLines();
     if (lines.length < seen) seen = 0; // rotated/truncated — rebaseline

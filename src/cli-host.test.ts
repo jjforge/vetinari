@@ -279,6 +279,22 @@ test("host log --tail prints the recent window oldest-first, then each line appe
   assert.deepEqual(exitCodes, []);
 });
 
+test("host log --tail -n 0 prints no backlog, then each line appended while it watches", async () => {
+  let onDisk = [line(START), line(STOP)];
+  const { deps, logged, exitCodes } = makeHostDeps({
+    readHostLogLines: () => onDisk,
+    watchHostLog: (onChange) => {
+      assert.deepEqual(logged, [], "a zero window prints no backlog");
+      onDisk = [...onDisk, line({ ts: "2026-11-02T12:00:00.000Z", event: "registry-enrol", project: "vetinari" })];
+      onChange();
+      return Promise.resolve();
+    },
+  });
+  await dispatchHost(hostLog({ follow: true, limit: "0" }), deps);
+  assert.deepEqual(logged, ['2026-11-02T12:00:00.000Z registry-enrol {"project":"vetinari"}']);
+  assert.deepEqual(exitCodes, []);
+});
+
 test("host log --tail rebaselines on a shorter (rotated) host log rather than re-printing it", async () => {
   let onDisk = [line(START), line(STOP)];
   const { deps, logged } = makeHostDeps({

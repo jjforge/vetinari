@@ -3,7 +3,8 @@
 // dashboard. It imports no `dashboard-*` module but the leaf `dashboard-event-text.ts`, so the
 // domain never reaches the dashboard through it (pinned by `import-cycles.test.ts`);
 // `dashboard-lifecycle.ts` and `dashboard-model.ts` re-export it.
-import { PARK_REASON_FACTS, type ParkReason } from "./park-reasons.ts";
+import { PARK_REASON_FACTS, type FailureCause, type ParkReason } from "./park-reasons.ts";
+import { failureDetailLine } from "./failure-detail.ts";
 import { applyPrune } from "./prune.ts";
 import { applyGraft, applyReplan } from "./plan.ts";
 import { type OrchestratorEvent } from "./event-log.ts";
@@ -27,10 +28,11 @@ export type IssueStatus = "completed" | "parked" | "failed" | "running" | "unsta
  */
 export type Membership = "member" | "grafted" | "pruned";
 
-/** An issue's lifecycle snapshot — its FSM state and, when `parked`, the reason. */
+/** An issue's lifecycle snapshot — its FSM state and, when `parked`, the reason; when `failed`, the cause. */
 export interface IssueLifecycle {
   state: IssueStatus;
   reason?: ParkReason;
+  cause?: FailureCause;
 }
 
 /**
@@ -195,6 +197,8 @@ export interface ReducedCampaign {
    * folded so the lifecycle can surface *why* an issue is held. Absent for an issue
    * parked only by a surviving on-disk record (the reason is read from the record). */
   parkReasons: Map<string, ParkReason>;
+  /** issue id → the `FailureCause` of its latest `failed` event, for every issue that has failed. */
+  failureCauses: Map<string, FailureCause>;
   /** the members of the wave a combined-gate `campaign-parked` landed on (ADR 0019) — a red
    * merged base. It is the *wave's* reason, not the members': each member keeps its own
    * lifecycle (a merged member stays `completed`, a question stays `parked{question}`), and
@@ -235,6 +239,9 @@ const ANSWER_SETTLING_EVENTS: ReadonlySet<string> = new Set(["spawn", "parked", 
 interface IssueRecord {
   outcome?: IssueStatus;
   parkReason?: ParkReason;
+  failureCause?: FailureCause;
+  /** a `green` landed with no `spawn` after it — a `failed` now is a `merge` failure */
+  greenSinceSpawn: boolean;
   detail?: string;
   sessionId?: string;
   title?: string;
@@ -276,6 +283,7 @@ const issueFieldsOf = (records: Map<string, IssueRecord>) => ({
   titles: valuesOf(records, (r) => r.title),
   mergedAt: valuesOf(records, (r) => r.mergedAt),
   parkReasons: valuesOf(records, (r) => r.parkReason),
+  failureCauses: valuesOf(records, (r) => r.failureCause),
 });
 
 /**
@@ -316,7 +324,15 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
   const issue = (id: string): IssueRecord => {
     let record = records.get(id);
     if (!record) {
-      record = { pendingGreen: false, answered: false, conflictParked: false, started: false, pruned: false, grafted: false };
+      record = {
+        greenSinceSpawn: false,
+        pendingGreen: false,
+        answered: false,
+        conflictParked: false,
+        started: false,
+        pruned: false,
+        grafted: false,
+      };
       records.set(id, record);
     }
     return record;
@@ -376,6 +392,8 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
         record.outcome = "running";
         record.parkReason = undefined;
       }
+      // A spawn starts a fresh run, so a later `failed` is the run's, not an earlier green's merge.
+      record.greenSinceSpawn = false;
       record.detail = `Running in an agent slot (${e.running ?? "?"} active, ${e.left ?? "?"} waiting)`;
     } else if (e.event === "turn" && e.taskId) {
       issue(normalize(String(e.taskId))).detail = `Agent turn ${e.turn ?? "?"} finished; waiting for verification/redrive`;
@@ -386,6 +404,7 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
       const record = issue(normalize(String(e.taskId)));
       record.outcome = "running";
       record.pendingGreen = true;
+      record.greenSinceSpawn = true;
       record.detail = e.branch ? `Green on ${e.branch} — pending merge onto the base` : "Green — pending merge onto the base";
     } else if (e.event === "re-admit" && e.taskId) {
       // A green whose merge collided is re-admitted for one retry by its own agent (design §6): it
@@ -429,9 +448,10 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
       const record = issue(normalize(String(e.taskId)));
       if (record.outcome === "parked") record.answered = true;
     } else if (e.event === "failed" && e.taskId) {
-      // A member the agent could not make green (design §2.1, §5 step 5): a terminal failure
-      // that holds its wave — the wave lands no `wave-done`, so it stays out of `closedWaves`
-      // and folds to `failed` (failure outranks parked, ADR 0019).
+      // A terminal failure (design §2.1, §5 step 5) that holds its wave — the wave lands no
+      // `wave-done`, so it stays out of `closedWaves` and folds to `failed` (failure outranks
+      // parked, ADR 0019). Its cause is `merge` when it failed on a still-pending green with no
+      // spawn since (the green could not land), else `run` (the run ended without a green).
       const taskId = normalize(String(e.taskId));
       const record = issue(taskId);
       // `completed` (merged) is terminal (design §2.2): a `failed` for an already-merged issue is
@@ -441,7 +461,11 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
         continue;
       }
       record.outcome = "failed";
-      record.detail ??= "Failed — the agent could not make it green";
+      const cause: FailureCause = record.pendingGreen && record.greenSinceSpawn ? "merge" : "run";
+      record.failureCause = cause;
+      // The latest failure explains the issue, replacing a green's stale "pending merge" line.
+      const line = failureDetailLine(typeof e.detail === "string" ? e.detail : undefined);
+      record.detail = line ? `Failed (${cause}): ${line}` : `Failed (${cause})`;
     } else if (e.event === "campaign-parked") {
       // The campaign paused at a wave boundary (design §2.1): a red merged base, an unresolved
       // issue park (question/stalled), or a merge conflict. No `wave-done` follows to close the
@@ -675,7 +699,7 @@ export function reduceCampaign(events: OrchestratorEvent[], opts: { alive?: bool
  */
 export function issueLifecycle(r: ReducedCampaign, id: string, opts: { alive?: boolean } = {}): IssueLifecycle {
   const base = r.outcomes.get(id) ?? "unstarted";
-  if (base === "failed") return { state: "failed" };
+  if (base === "failed") return { state: "failed", cause: r.failureCauses.get(id) ?? "run" };
   if (r.conflictParked.has(id)) return { state: "parked", reason: "conflict" };
   if (base === "parked" && answeredAwaitingReadmit(r, id, opts.alive)) return { state: "running" };
   if (base === "parked") return { state: "parked", reason: r.parkReasons.get(id) ?? "question" };

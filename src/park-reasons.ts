@@ -19,6 +19,14 @@ import { campaignState, type IssueStatus, type WaveStatus } from "./campaign-fol
 export type ParkReason = "question" | "stalled" | "conflict" | "red-base" | "crash" | "stopped" | "outdated-agent";
 
 /**
+ * Why an issue is `failed` (glossary **Failure cause**), derived from the log with no event field:
+ * - `run`   — the run ended without a green: it errored or exited non-zero.
+ * - `merge` — it went green, but the green could not land for a non-conflict reason (a `failed`
+ *   while its green is still pending, with no `spawn` since that green).
+ */
+export type FailureCause = "run" | "merge";
+
+/**
  * Everything a surface needs to know about one park reason (glossary **Answerable park** /
  * **Redrive-only park**). Each move is a lower-case phrase with no trailing period, commands in
  * backticks, `<id>` where the issue id belongs; render it with {@link recoverySentence}.

@@ -40,7 +40,7 @@ test("issue lifecycle + wave/campaign folds are one FSM, tested by replaying eve
   assert.deepEqual(issueLifecycle(reduced, "101"), { state: "completed" });
   assert.deepEqual(issueLifecycle(reduced, "102"), { state: "parked", reason: "question" });
   assert.deepEqual(issueLifecycle(reduced, "103"), { state: "parked", reason: "conflict" });
-  assert.deepEqual(issueLifecycle(reduced, "104"), { state: "failed" });
+  assert.deepEqual(issueLifecycle(reduced, "104"), { state: "failed", cause: "run" });
   // Every id is a plain member here; the folds skip pruned membership only.
   for (const id of ["101", "102", "103", "104"]) assert.equal(issueMembership(reduced, id), "member");
 
@@ -255,7 +255,7 @@ test("reduceCampaign: a spawn re-runs a failed member back to running — redriv
   // A later failure for the same id still folds back to failed — the promotion is a re-run, not a lock.
   const refailed = reduceCampaign([...base, event("failed", { ts: "t7", taskId: "6" })]);
   const refailedStatuses = (refailed.waves[refailed.currentWave] ?? []).map((id) => ({ status: issueLifecycle(refailed, id).state }));
-  assert.deepEqual(issueLifecycle(refailed, "6"), { state: "failed" });
+  assert.deepEqual(issueLifecycle(refailed, "6"), { state: "failed", cause: "run" });
   assert.equal(waveState(refailedStatuses), "failed");
   assert.equal(campaignState([waveState(refailedStatuses)]), "failed");
 });
@@ -404,7 +404,7 @@ test("reduceCampaign folds a campaign-failed stop marker to a failed, un-closed 
   ]);
 
   assert.deepEqual(issueLifecycle(reduced, "101"), { state: "completed" });
-  assert.deepEqual(issueLifecycle(reduced, "102"), { state: "failed" });
+  assert.deepEqual(issueLifecycle(reduced, "102"), { state: "failed", cause: "run" });
 
   // The failed wave is not closed — it holds, it does not read done.
   assert.ok(!reduced.closedWaves.has(0), "the wave holding the failure is not closed");

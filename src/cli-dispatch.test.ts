@@ -449,7 +449,7 @@ const holdParity = async (events: unknown[], records: { taskId: string; reason: 
   });
   await dispatch({ kind: "parked" }, deps);
   const cli = /^campaign parked \(([a-z-]+)\) — (.*)$/m.exec(logged.join("\n"));
-  const gateway = /^ {2}⏸ ([a-z-]+) — (.*)$/m.exec(formatGatewayStatus([buildStatus(cfg, { alive })]));
+  const gateway = /^ {2}⏸ ([a-z-]+) — (.*)$/m.exec(formatGatewayStatus([buildStatus(cfg, { liveness: alive ? "live" : "dead" })]));
   return { cli: cli && [cli[1], cli[2]], gateway: gateway && [gateway[1], gateway[2]] };
 };
 

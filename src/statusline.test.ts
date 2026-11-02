@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { ResolvedConfig } from "./config.ts";
 import { event } from "./event-log.ts";
 import { registerProject } from "./lease.ts";
+import { buildStatus } from "./dashboard-status.ts";
 import { campaignStatusLine, formatContextLine, formatStatusLine, trimModelName } from "./statusline.ts";
 
 test("formatStatusLine summarizes the running wave and status counts on one line", () => {
@@ -297,10 +298,29 @@ test("campaignStatusLine reads an answered park as running while a live campaign
   assert.doesNotMatch(line, /question/);
 });
 
-test("campaignStatusLine keeps an answered park parked, and a running issue running, with no live campaign lease", () => {
+test("campaignStatusLine keeps an answered park parked, and crash-folds the in-flight issue, with no live campaign lease", () => {
   const { cfg, configDir } = answeredParkCfg();
 
-  // `alive` is left undefined, never `false`: 802 still reads 🔄, not crash-folded to parked.
+  // No lease held reads the run dead, as the dashboard does: 802 died with no verdict.
+  const line = campaignStatusLine(cfg, configDir);
+  assert.equal(line, "🏰 ⏸2 ⚪1 · question, crash");
+  // The same issues the project page shows parked.
+  const page = buildStatus(cfg, { liveness: "dead" });
+  assert.deepEqual(
+    page.waves[0].issues.map((i) => [i.issueNumber, i.status, i.reason]),
+    [
+      ["801", "parked", "question"],
+      ["802", "parked", "crash"],
+    ],
+  );
+});
+
+test("campaignStatusLine applies neither overlay when the lease probe fails", () => {
+  const { cfg, configDir } = answeredParkCfg();
+  // A slots path that is a file, not a directory, makes the lease probe throw.
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, "slots"), "");
+
   assert.equal(campaignStatusLine(cfg, configDir), "🏰 🔄1 ⏸1 ⚪1 · question");
 });
 
@@ -308,5 +328,5 @@ test("campaignStatusLine does not count a standalone run's lease as a live campa
   const { cfg, configDir } = answeredParkCfg();
   registerProject(configDir, cfg.project, 1, "run", 0, { pid: process.pid });
 
-  assert.equal(campaignStatusLine(cfg, configDir), "🏰 🔄1 ⏸1 ⚪1 · question");
+  assert.equal(campaignStatusLine(cfg, configDir), "🏰 ⏸2 ⚪1 · question, crash");
 });

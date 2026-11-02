@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { hostLogger, type Logger } from "./log.ts";
 import { type ProjectPointer } from "./registry.ts";
 import { projectHasLiveCampaign } from "./lease.ts";
+import { livenessFromProbe } from "./campaign-read.ts";
 import { readEventLog, type OrchestratorEvent } from "./event-log.ts";
 import { humanizeLogLine, localTime, type HumanizedRow } from "./log-view.ts";
 import { describeEvent, festiveFor, formatFeedEvent, lastEventText, titlesFromLog } from "./dashboard-event-text.ts";
@@ -376,8 +377,8 @@ export function buildLanding(
     }
     const cfg = statusConfigFromPointer(pointer);
     const events = readEventLog(cfg);
-    const alive = configDir !== undefined ? projectHasLiveCampaign(configDir, pointer.project) : undefined;
-    const status = buildStatus(cfg, { alive });
+    const liveness = configDir !== undefined ? livenessFromProbe(() => projectHasLiveCampaign(configDir, pointer.project)) : "unknown";
+    const status = buildStatus(cfg, { liveness });
     // merged-today counts every issue merged today across all of the project's runs
     // — the live run plus every archived run, deduped per issue — so a project that
     // ran several campaigns today counts them all, not just its latest run (#97).

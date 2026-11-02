@@ -15,16 +15,12 @@ import {
   type DisplayStatus,
   type IssuePhase,
   type Membership,
-  type ReducedCampaign,
   type WaveStatus,
-  answeredAwaitingReadmit,
-  issueLifecycle,
   issueMembership,
   issuePhase,
-  parkReasonFromEvent,
-  reduceCampaign,
   waveState,
 } from "./dashboard-lifecycle.ts";
+import { type CampaignLiveness, livenessFromProbe, readCampaign } from "./campaign-read.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -174,89 +170,39 @@ const closedWaveTimeSplits = (events: OrchestratorEvent[]): Map<string, WaveTime
 };
 
 /**
- * The one rule for which parked records count (#379) — the project page (`buildStatus`) and
- * the landing (its card and cross-repo queue, off `status.parked`) both read it, so the two
- * surfaces never disagree. A record counts when its issue is in the current campaign's plan
- * (the reducer's pruned loop-facing `waves`, folded from the latest `campaign-start` only, so a
- * superseded campaign's records drop out), not in a closed wave, and its issue has not merged —
- * `completed` is terminal (design §2.2), so a record that outlived a since-merged issue is a
- * stale straggler, not a park (#465). An empty plan — the live
- * log archived or emptied — keeps every surviving record, so a park that outlived its log
- * still counts (#232).
- */
-export const parkedInCurrentPlan = (
-  records: ParkedRecord[],
-  plan: { waves: string[][]; closedWaves: Set<number>; outcomes: Map<string, string> },
-): ParkedRecord[] => {
-  const activeIssueNumbers = new Set(plan.waves.flat());
-  const closedIssueNumbers = new Set([...plan.closedWaves].flatMap((index) => plan.waves[index] ?? []));
-  return records.filter((parked) => {
-    const issueNumber = normalize(parked.taskId);
-    return (
-      (!activeIssueNumbers.size || activeIssueNumbers.has(issueNumber)) &&
-      !closedIssueNumbers.has(issueNumber) &&
-      plan.outcomes.get(issueNumber) !== "completed"
-    );
-  });
-};
-
-/**
- * The in-plan parked records ({@link parkedInCurrentPlan}) still held on a human — `status.parked`,
- * the set the parked panel, `/status` and `vetinari parked` all read (#685). An answered park a
- * live campaign will re-admit is no longer held, so it drops out.
- */
-export const heldParkedRecords = (inPlan: ParkedRecord[], reduced: ReducedCampaign, alive: boolean | undefined): ParkedRecord[] =>
-  inPlan.filter((parked) => !answeredAwaitingReadmit(reduced, normalize(parked.taskId), alive));
-
-/**
  * Reconstruct a project's live campaign status off its event log (ADR 0005/0019).
- * Each chip composes the two orthogonal axes — its `issueLifecycle` (the dot/word) and
- * `issueMembership` (the badge) — and each wave's status is the pure `waveState` fold of
- * its members, so a wave with a red member reads `failed` and a held wave reads `parked`
- * by construction (no render-time precedence). Liveness feeds crash detection (design §7):
- * `dead` marks a run whose process is gone (an archived read) and `alive` carries the live
- * host-slot probe (`projectHasLiveCampaign`); either way an `alive === false` run with no
- * terminal stop marker since the latest `wave-start` reconciles its still-`running` issues
- * to `parked{crash}` inside the
- * reducer. Omitting both leaves the live default — `running` stays `running`.
+ * Each chip composes the two orthogonal axes — its lifecycle off the campaign read
+ * ({@link readCampaign}: the dot/word) and `issueMembership` (the badge) — and each wave's status
+ * is the pure `waveState` fold of its members, so a wave with a red member reads `failed` and a
+ * held wave reads `parked` by construction (no render-time precedence). `opts.liveness` is the
+ * mode the caller's lease probe gave (`unknown` when it has none); `opts.archived` marks a read of
+ * an archived run, which is `dead` by definition and renders no phases. A live read with no lease
+ * is `dead` too, but keeps its phases.
  */
-export function buildStatus(cfg: ResolvedConfig, opts: { dead?: boolean; alive?: boolean } = {}): CampaignStatus {
+export function buildStatus(cfg: ResolvedConfig, opts: { liveness?: CampaignLiveness; archived?: boolean } = {}): CampaignStatus {
   const events = readEventLog(cfg);
-  // An archived read is dead by definition; a live read passes the slot-lease probe. The
-  // reducer folds an in-flight `running` issue of a dead run to `parked{crash}` (§7, §15).
-  const alive = opts.dead ? false : opts.alive;
-  const reduced = reduceCampaign(events, { alive });
-  const { waves, layout, name, festiveOffset, outcomes, details, titles, closedWaves } = reduced;
+  const read = readCampaign(events, listParked(cfg), opts.archived ? "dead" : (opts.liveness ?? "unknown"));
+  const { waves, layout, name, festiveOffset, details, titles, closedWaves } = read;
 
   const closedIssueNumbers = new Set([...closedWaves].flatMap((index) => waves[index] ?? []));
   const timeSplits = closedWaveTimeSplits(events);
-  const parkedRecords = parkedInCurrentPlan(listParked(cfg), { waves, closedWaves, outcomes });
-  for (const parked of parkedRecords) {
-    const taskId = normalize(parked.taskId);
-    outcomes.set(taskId, "parked");
-    reduced.parkReasons.set(taskId, parkReasonFromEvent(parked.reason));
-    details.set(taskId, `Parked: ${parked.reason}`);
-  }
-  // An answered park a live campaign will re-admit is no longer held on a human: it reads
-  // `running` (the lifecycle overlay below) and leaves the parked panel and every PARKED count.
-  const shownParked = heldParkedRecords(parkedRecords, reduced, alive);
 
   // Display waves render off `layout` (the pre-prune membership) so a pruned issue still
   // shows as a chip in the wave it left (ADR 0007). Each chip carries both axes; the wave's
   // own status is the pure fold of its members (`waveState`), pruned members excluded. A
-  // crashed run's in-flight issues already read `parked{crash}` off the reducer above.
+  // crashed run's in-flight issues already read `parked{crash}` off the campaign read.
   const displayWaves = layout.map((wave, index) => {
     const issues = wave.map((issueNumber): StatusIssue => {
-      const life = issueLifecycle(reduced, issueNumber, { alive });
+      const life = read.lifecycle(issueNumber);
       // A live `running` issue carries its phase (design §11, #359) — the step it is in, derived
-      // from its latest event. An archived read (`dead`) renders no phases, so it is skipped there.
-      const phase = !opts.dead && life.state === "running" ? issuePhase(events, issueNumber) : undefined;
+      // from its latest event. An archived read renders no phases, so it is skipped there.
+      const phase = !opts.archived && life.state === "running" ? issuePhase(events, issueNumber) : undefined;
       return {
         issueNumber,
         status: life.state,
         ...(life.reason ? { reason: life.reason } : {}),
-        membership: issueMembership(reduced, issueNumber),
-        ...(reduced.pendingGreen.has(issueNumber) ? { pendingGreen: true } : {}),
+        membership: issueMembership(read, issueNumber),
+        ...(read.pendingGreen.has(issueNumber) ? { pendingGreen: true } : {}),
         ...(phase ? { phase } : {}),
         name: titles.get(issueNumber),
         detail: details.get(issueNumber),
@@ -264,9 +210,9 @@ export function buildStatus(cfg: ResolvedConfig, opts: { dead?: boolean; alive?:
     });
     // A red-base wave-park is the wave's own reason (design §2.3): its members keep their
     // lifecycle (a merged member stays completed), so the hold shows only on the wave.
-    const redBase = wave.some((issueNumber) => reduced.redBase.has(issueNumber));
+    const redBase = wave.some((issueNumber) => read.redBase.has(issueNumber));
     // An operator stop is likewise the wave's own hold, shown only on the wave.
-    const stopped = wave.some((issueNumber) => reduced.stopped.has(issueNumber));
+    const stopped = wave.some((issueNumber) => read.stopped.has(issueNumber));
     const waveReason: ParkReason | undefined = redBase ? "red-base" : stopped ? "stopped" : undefined;
     // `closed` is the reducer's `closedWaves` membership carried onto the display wave —
     // the wave actually closed (its gates ran and `wave-done` logged, with no conflict-parked
@@ -300,11 +246,11 @@ export function buildStatus(cfg: ResolvedConfig, opts: { dead?: boolean; alive?:
     name,
     festiveOffset,
     waves: displayWaves,
-    parked: shownParked.map(toParkedIssue),
+    parked: read.parked.map(toParkedIssue),
     // The wave in flight is the reducer's `currentWave` (design §11); its members are what the
     // live tail follows. Always an array (empty when none is in flight) so the tail scopes rather
     // than falling back to every runner across the plan.
-    inFlight: reduced.currentWave >= 0 ? [...(reduced.waves[reduced.currentWave] ?? [])] : [],
+    inFlight: read.currentWave >= 0 ? [...(read.waves[read.currentWave] ?? [])] : [],
     stopPending: stopPending(events),
     baseGates: campaignBaseGates(events),
   };
@@ -386,7 +332,7 @@ export const statusConfigFromPointer = (pointer: ProjectPointer): ResolvedConfig
  * needs the project's own `fetchTask`); the aggregated view is names-free. `configDir`
  * (the gateway config dir) enables live crash detection (design §7): each project's
  * host-slot lease is probed for liveness so a run that died with no verdict folds to
- * `parked{crash}`. Omitted (a pure caller with no lease to reach), the live default holds.
+ * `parked{crash}`. Omitted (a pure caller with no lease to reach), each reads `unknown`.
  */
 export function buildAllStatus(pointers: ProjectPointer[], logger: Logger = hostLogger(), configDir?: string): CampaignStatus[] {
   const statuses: CampaignStatus[] = [];
@@ -395,8 +341,8 @@ export function buildAllStatus(pointers: ProjectPointer[], logger: Logger = host
       logger.log("status-project-skipped", { project: pointer.project, baseLocation: pointer.baseLocation });
       continue;
     }
-    const alive = configDir !== undefined ? projectHasLiveCampaign(configDir, pointer.project) : undefined;
-    statuses.push(buildStatus(statusConfigFromPointer(pointer), { alive }));
+    const liveness = configDir !== undefined ? livenessFromProbe(() => projectHasLiveCampaign(configDir, pointer.project)) : "unknown";
+    statuses.push(buildStatus(statusConfigFromPointer(pointer), { liveness }));
   }
   return statuses;
 }

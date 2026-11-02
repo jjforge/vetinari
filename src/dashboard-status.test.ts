@@ -365,7 +365,7 @@ test("buildStatus shows an answered park running in the `answered` phase while a
   const dir = join(tmpdir(), `vetinari-status-answered-live-${Date.now()}`);
   withGatewayHome(dir, () => {
     seedAnsweredPark(dir);
-    const status = buildStatus(cfgFor(dir), { alive: true });
+    const status = buildStatus(cfgFor(dir), { liveness: "live" });
     const issue = status.waves[0].issues.find((i) => i.issueNumber === "801");
     assert.equal(issue?.status, "running");
     assert.equal(issue?.reason, undefined);
@@ -376,11 +376,11 @@ test("buildStatus shows an answered park running in the `answered` phase while a
 });
 
 test("buildStatus keeps an answered park parked, answeredAt and all, when no campaign is live", () => {
-  for (const alive of [undefined, false]) {
-    const dir = join(tmpdir(), `vetinari-status-answered-idle-${alive}-${Date.now()}`);
+  for (const liveness of ["unknown", "dead"] as const) {
+    const dir = join(tmpdir(), `vetinari-status-answered-idle-${liveness}-${Date.now()}`);
     withGatewayHome(dir, () => {
       seedAnsweredPark(dir);
-      const status = buildStatus(cfgFor(dir), { alive });
+      const status = buildStatus(cfgFor(dir), { liveness });
       const issue = status.waves[0].issues.find((i) => i.issueNumber === "801");
       assert.equal(issue?.status, "parked");
       assert.equal(issue?.reason, "question");
@@ -398,7 +398,7 @@ test("buildStatus reads an answered park `starting` once the live campaign's re-
   withGatewayHome(dir, () => {
     seedAnsweredPark(dir, [event("spawn", { ts: "2026-09-02T04:21:00.000Z", taskId: "801", running: 2, left: 0 })]);
     rmSync(join(dir, "parked", "801.json")); // the re-admitted run consumes the answered record
-    const issue = buildStatus(cfgFor(dir), { alive: true }).waves[0].issues.find((i) => i.issueNumber === "801");
+    const issue = buildStatus(cfgFor(dir), { liveness: "live" }).waves[0].issues.find((i) => i.issueNumber === "801");
     assert.equal(issue?.status, "running");
     assert.deepEqual(issue?.phase, { label: "starting", steady: false });
   });
@@ -408,7 +408,7 @@ test("buildStatus shows a pruned answered park `pruned`, never running, under a 
   const dir = join(tmpdir(), `vetinari-status-answered-pruned-${Date.now()}`);
   withGatewayHome(dir, () => {
     seedAnsweredPark(dir, [event("prune", { ts: "2026-09-02T04:22:00.000Z", target: "801", removed: ["801"], dropped: ["801"] })]);
-    const issue = buildStatus(cfgFor(dir), { alive: true }).waves[0].issues.find((i) => i.issueNumber === "801");
+    const issue = buildStatus(cfgFor(dir), { liveness: "live" }).waves[0].issues.find((i) => i.issueNumber === "801");
     assert.equal(issue?.membership, "pruned");
     assert.notEqual(issue?.status, "running");
     assert.equal(issue?.phase, undefined);
@@ -1026,7 +1026,7 @@ test("a dead (archived) run folds its in-flight `running` to parked{crash}, whil
   // The dead read: the log has no terminal event and the process is gone, so the reducer folds
   // the in-flight issue/wave to `parked{crash}` — an archived run must carry no live status.
   assert.equal(archivedRunState(events), "stalled");
-  const status = buildStatus(cfg, { dead: true });
+  const status = buildStatus(cfg, { archived: true });
   const statuses = status.waves.flatMap((w) => [w.status as string, ...w.issues.map((i) => i.status as string)]);
   assert.ok(!statuses.includes("running"), `an archived run must show no live status; got ${statuses.join(", ")}`);
   assert.equal(status.waves[0].status, "parked");
@@ -1092,7 +1092,7 @@ test("buildStatus attaches a live running issue's phase, and an archived run car
   const archive = join(dir, "logs", "archive", "orchestrator-2025-01-01T00-06-00-000Z.jsonl");
   mkdirSync(join(dir, "logs", "archive"), { recursive: true });
   writeJsonl(archive, events);
-  const archived = buildStatus(archiveStatusConfig("demo", archive), { dead: true });
+  const archived = buildStatus(archiveStatusConfig("demo", archive), { archived: true });
   for (const issue of archived.waves[0].issues) assert.equal(issue.phase, undefined);
 });
 
@@ -1112,7 +1112,7 @@ test("buildStatus folds a campaign stopped between waves to parked{stopped} on t
   ];
   writeJsonl(join(dir, "logs", "orchestrator.jsonl"), events);
 
-  for (const status of [buildStatus(cfgFor(dir)), buildStatus(cfgFor(dir), { alive: false })]) {
+  for (const status of [buildStatus(cfgFor(dir)), buildStatus(cfgFor(dir), { liveness: "dead" })]) {
     assert.deepEqual(
       status.waves.map((w) => [w.status, w.reason]),
       [

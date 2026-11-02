@@ -9,7 +9,7 @@ import { reduceCampaign } from "./dashboard-lifecycle.ts";
  * full, clean finish), else `stalled` — the run stopped with no terminal event
  * (killed mid-wave, a crash), the coarse run-level word for the archived list. A
  * stalled run still expands to the waves that did run; its in-flight issues, dead with
- * no verdict, fold to `parked{crash}` when read back (`buildStatus({ dead: true })`,
+ * no verdict, fold to `parked{crash}` when read back (`buildStatus({ archived: true })`,
  * design §7). */
 export type ArchivedRunState = "complete" | "stalled";
 

@@ -25,6 +25,16 @@ import type { ParkedRecord } from "./state.ts";
  */
 export type CampaignLiveness = "live" | "dead" | "unknown";
 
+/** The liveness mode a lease probe gives: `live` when it finds a campaign lease, `dead` when it
+ * finds none, `unknown` when the probe itself throws. */
+export const livenessFromProbe = (probe: () => boolean): CampaignLiveness => {
+  try {
+    return probe() ? "live" : "dead";
+  } catch {
+    return "unknown";
+  }
+};
+
 /** A project's campaign as every reader sees it: the reduced plan, and each issue's lifecycle. */
 export interface CampaignRead extends ReducedCampaign {
   /** the issue's lifecycle with every overlay applied — the one answer to "where is it?". */

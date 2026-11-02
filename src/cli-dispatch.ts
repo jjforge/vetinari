@@ -44,9 +44,10 @@ import type { runGraft } from "./graft.ts";
 import { GraftRejectedError, describeGraftRejections } from "./graft.ts";
 import { describeReplan, type runReplan } from "./replan.ts";
 import type { OrchestratorEvent, readEventLog } from "./event-log.ts";
-import { campaignStarted, issueLifecycle, reduceCampaign, waveState, type ReducedCampaign } from "./campaign-fold.ts";
+import { campaignStarted, issueLifecycle, reduceCampaign, waveState, type IssueLifecycle, type ReducedCampaign } from "./campaign-fold.ts";
+import { livenessFromProbe, readCampaign } from "./campaign-read.ts";
 import { extractParkedDetails } from "./dashboard-event-text.ts";
-import { heldParkedRecords, parkedInCurrentPlan, stopPending } from "./dashboard-status.ts";
+import { stopPending } from "./dashboard-status.ts";
 import { formatBaseGateEstimate, makeReporter } from "./report.ts";
 import { pastBaseGates } from "./slow-gates.ts";
 import { Refusal } from "./refusal.ts";
@@ -86,10 +87,10 @@ export type AgentOverride = { provider?: string; model?: string; effort?: string
  * holds — the same waves, wave-level holds (`red-base`, an operator `stopped`) and member
  * lifecycles `/status` reads off `CampaignStatus` — beside the parked records still held in it.
  */
-const parkHoldOf = (reduced: ReducedCampaign, parked: readonly unknown[], alive?: boolean): ParkHoldCampaign => ({
+const parkHoldOf = (reduced: ReducedCampaign, lifecycle: (id: string) => IssueLifecycle, parked: readonly unknown[]): ParkHoldCampaign => ({
   waves: reduced.waves.map((wave) => {
     const issues = wave.map((id) => {
-      const { state, reason } = issueLifecycle(reduced, id, { alive });
+      const { state, reason } = lifecycle(id);
       return { status: state, reason };
     });
     const redBase = wave.some((id) => reduced.redBase.has(id));
@@ -562,13 +563,12 @@ export async function dispatch(cmd: Command, deps: DispatchDeps): Promise<void> 
       const recs = deps.listParked(cfg);
       // A red-base/crash park writes no per-issue record (src/archive.ts), and a record outside the
       // current plan holds nothing, so reading records alone would misreport a parked campaign as
-      // idle. Ask the campaign's own fold, over the records still held in its plan — the set
-      // `/status` reads — so both name the same hold (#685). The liveness probe lets a crashed
-      // run's in-flight members reconcile to parked{crash} (design §7).
-      const alive = deps.projectHasLiveCampaign(deps.host.configDir, cfg.project);
-      const reduced = reduceCampaign(deps.readEventLog(cfg), { alive });
-      const held = heldParkedRecords(parkedInCurrentPlan(recs, reduced), reduced, alive);
-      const hold = campaignParkHold(parkHoldOf(reduced, held, alive));
+      // idle. Ask the campaign read, over the records still held in its plan — the set `/status`
+      // reads — so both name the same hold (#685). The lease probe's mode lets a crashed run's
+      // in-flight members reconcile to parked{crash} (design §7).
+      const liveness = livenessFromProbe(() => deps.projectHasLiveCampaign(deps.host.configDir, cfg.project));
+      const read = readCampaign(deps.readEventLog(cfg), recs, liveness);
+      const hold = campaignParkHold(parkHoldOf(read, read.lifecycle, read.parked));
       if (hold) deps.log(`campaign parked (${hold}) — ${recoverySentence(PARK_REASON_FACTS[hold].campaignMove, "")}`);
       else if (!recs.length) deps.log("nothing parked");
       for (const r of recs) {
@@ -712,7 +712,7 @@ async function dispatchCampaign(cmd: Extract<Command, { kind: "campaign" }>, dep
   if (!cmd.dryRun && !cmd.supersede) {
     const reduced = reduceCampaign(deps.readEventLog(cfg));
     // No records are passed: a red-base park refuses even beside a record listed in its wave.
-    if (campaignParkHold(parkHoldOf(reduced, [])) === "red-base")
+    if (campaignParkHold(parkHoldOf(reduced, (id) => issueLifecycle(reduced, id), [])) === "red-base")
       throw new Refusal(
         `campaign: the last campaign is parked on a red merged base at wave ${reduced.parkedWave + 1} — fix forward on the base, ` +
           "then run `vetinari redrive` (or pass --supersede to archive it and start fresh).",

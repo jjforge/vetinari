@@ -39,7 +39,7 @@ Three properties carry the whole value. Everything else in the tool exists to se
 | `unstarted` | in the plan, no agent yet |
 | `running` | an agent is on it (or waiting for a container slot), or it is green but not yet merged onto the base |
 | `parked` | held on you; work preserved; the **reason** says what happened and what to do |
-| `failed` | the agent could not make it green; terminal until you change something |
+| `failed` | its run ended without a green (cause `run`), or it went green but the green could not land on the base for a reason other than a conflict (cause `merge`); terminal until you change something — a plain redrive lands a `merge` failure's kept green |
 | `completed` | merged onto the base |
 
 Waves, campaigns and the project card roll up from their issues in this order: failed > parked > running > completed. A campaign with one parked issue reads _parked_ until you resolve it. It cannot read _complete_ while anything is unresolved.
@@ -52,9 +52,17 @@ Waves, campaigns and the project card roll up from their issues in this order: f
 | `stalled` | turn budget spent, or the agent went quiet, or it produced no change | read the turn log; answer with guidance, or prune |
 | `conflict` | its green branch conflicts with the base at merge | resolve the conflict on the base, then redrive |
 | `red-base` | every issue passed alone; the merged base fails together | fix forward on the base, then redrive |
-| `crash` | the run died with no verdict | redrive |
+| `crash` | the run died with no verdict — an issue mid-run, or a campaign that died between waves (or before its first) with waves left to run | redrive |
 | `stopped` | you stopped the run (Ctrl-C / SIGTERM) before it reached a verdict; its work is kept | `vetinari run <id>` for a standalone run, or redrive a campaign |
 | `outdated-agent` | the agent CLI is too old for the model, so the run could not start | update the agent CLI in the project's sandbox (`vetinari build` for the default Docker image), then redrive (or `vetinari run <id>` for a standalone run) |
+| `cleared` | the campaign stopped, then a prune removed the issue holding it; waves are left to run and nothing else is wrong (shown on the next wave, never announced) | redrive |
+
+**Failure causes, and the move each one asks of you.** A `failed` issue says which of the two it is, then the line from its failure worth reading (an `error:`/`fatal:` line when there is one).
+
+| Cause | What happened | Your move |
+| --- | --- | --- |
+| `run` | the run ended without a green: it errored, or its process exited non-zero | read the run log, then `vetinari prune <id>` or `vetinari redrive --override` |
+| `merge` | it went green, but the green could not land on the base for a reason other than a conflict (a dirty checkout, a held lock); the green is kept | fix the checkout, then `vetinari redrive` |
 
 **Your six moves.** These are the only things a human ever does to a campaign:
 

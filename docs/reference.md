@@ -233,14 +233,18 @@ env key or token kind) records that a harvested finding was scrubbed of secrets 
 never carries the matched text.
 
 **Park reasons** (design §2.3) — the one enum on the parked record, the `parked`
-event, and the dashboard: `question | stalled | conflict | red-base | crash | stopped | outdated-agent`.
+event, and the dashboard: `question | stalled | conflict | red-base | crash | stopped | outdated-agent | cleared`.
 `detail` carries the specifics. `question` and `stalled` are resumable by an
-answer; `conflict`, `red-base`, `crash`, `stopped`, and `outdated-agent` need a redrive after a human
+answer; `conflict`, `red-base`, `crash`, `stopped`, `outdated-agent`, and `cleared` need a redrive after a human
 move (a `stopped` or `outdated-agent` standalone run also continues with `vetinari run <id>`). A `stopped`
 or `outdated-agent` record is never announced and cannot be answered. A `conflict` record is
 announced but cannot be answered either: resolve the conflict on the base, then `vetinari redrive`.
-An answer to a campaign member whose last outcome is `failed` is delivered but starts no redrive — a
-plain redrive refuses a failed member — so re-run it with `vetinari redrive --override`. `outdated-agent` is the
+`cleared` is never logged: the dashboard folds it onto the next unrun wave of a stopped campaign
+whose hold a prune removed. A `failed` member carries a failure cause instead — `run` (the run ended
+without a green) or `merge` (it went green, but the green could not land for a non-conflict reason).
+An answer to a campaign member whose last outcome is a `run` failure is delivered but starts no
+redrive — a plain redrive refuses it — so re-run it with `vetinari redrive --override`; a plain
+redrive lands a `merge` failure's kept green once the checkout is fixed. `outdated-agent` is the
 agent CLI too old for the model (its `detail` is the CLI's error line): update the agent CLI in the
 project's sandbox (`vetinari build` for the default Docker image), then redrive.
 

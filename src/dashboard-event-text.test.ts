@@ -47,6 +47,14 @@ test("describeEvent narrates a failed-check re-admit as the issue retrying its f
   );
 });
 
+test("describeEvent narrates a failed issue by its detail's error line, never claiming it could not be made green", () => {
+  const merge = describeEvent(event("failed", { taskId: "685", detail: "error: Your local changes…\nAborting" }));
+  assert.equal(merge, "#685 failed: error: Your local changes…");
+  const bare = describeEvent(event("failed", { taskId: "685" }));
+  assert.equal(bare, "#685 failed");
+  for (const text of [merge, bare]) assert.doesNotMatch(text, /could not be made green/);
+});
+
 test("festiveFromCookie reads the toggle out of the request's Cookie header (#193)", () => {
   // Absent header → the fallback (the config default; false at the host dashboard).
   assert.equal(festiveFromCookie(undefined, false), false);

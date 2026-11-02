@@ -118,7 +118,7 @@ Membership is an orthogonal axis — `member | grafted | pruned` — so a chip s
 
 ### 2.3 Park reasons — one enum
 
-`question | stalled | conflict | red-base | crash | stopped | outdated-agent`. This is the reason on the parked record, the reason on the `parked` event, the reason the reducer exposes, and the reason the dashboard and the docs use. `detail` carries the specifics (which budget, idle vs no-commit, the conflict output, the gate tail, or the stop signal name). The reason selects the recovery affordance:
+`question | stalled | conflict | red-base | crash | stopped | outdated-agent | cleared`. This is the reason on the parked record, the reason on the `parked` event, the reason the reducer exposes, and the reason the dashboard and the docs use. `detail` carries the specifics (which budget, idle vs no-commit, the conflict output, the gate tail, or the stop signal name). The reason selects the recovery affordance:
 
 | Reason | Set by | Resumable by an answer | Needs a redrive |
 | --- | --- | --- | --- |
@@ -126,9 +126,12 @@ Membership is an orthogonal axis — `member | grafted | pruned` — so a chip s
 | `stalled` | run loop on turn budget, idle timeout, or an empty COMPLETE | yes (an answer is guidance) | no |
 | `conflict` | campaign when a green's retried merge collides again (§6) — the first collision is retried, never parked | no | yes, after the human resolves it |
 | `red-base` | campaign on a red merged base — the wave's reason, carried by `campaign-parked` | no | yes, after fix-forward or prune |
-| `crash` | reconciliation (dead process, no stop marker since the latest wave-start) | no | yes |
+| `crash` | reconciliation (dead process, no stop marker since the latest wave-start) — an in-flight member, or, for a campaign that died between waves (or after `campaign-start`, before its first `wave-start`) with unrun waves left, the next unrun wave | no | yes |
 | `stopped` | run loop on SIGINT/SIGTERM/SIGHUP before a verdict (its work is kept) | no | yes — a redrive, or `vetinari run <id>` for a standalone run |
 | `outdated-agent` | run loop when the agent call throws the provider's "CLI too old for this model" error (`detail` is that line; only `claude` has a pattern) | no | yes — after updating the agent CLI in the project's sandbox (`vetinari build` for the default Docker image); a redrive, or `vetinari run <id>` for a standalone run |
+| `cleared` | the reducer, on the next unrun wave of a stopped campaign (a `campaign-parked`/`campaign-failed` since its latest `wave-start`) whose hold a prune removed — no wave still folds `parked` or `failed` — with unrun waves left. Never logged, never announced; a prune that leaves nothing unrun leaves the campaign `completed` | no | yes |
+
+A `failed` issue carries a **failure cause** instead of a reason, derived from the log with no event field: `merge` when it failed while its green was still pending with no `spawn` since that green (the green could not land for a non-conflict reason — a dirty checkout, a held lock), else `run` (the run ended without a green: it errored or exited non-zero; a `spawn` after a `failed` — a `redrive --override` re-run — starts fresh). The issue's explanation is its latest `failed` event's: `Failed (<cause>): <line>`, where the line is the `detail`'s first `error:`/`fatal:` line, else its first non-empty line. A `run` failure asks the human to read the run log, then `vetinari prune <id>` or `vetinari redrive --override`; a `merge` failure to fix the checkout, then `vetinari redrive`, which lands the kept green.
 
 ### 2.4 Roll-ups
 

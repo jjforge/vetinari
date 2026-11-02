@@ -234,3 +234,47 @@ test("a dead run with no stop marker crash-folds its in-flight issue to parked{c
   });
   assert.deepEqual(issueLifecycle(stopped, "1"), { state: "running" });
 });
+
+test("a failed issue carries its failure cause — merge after a pending green, run otherwise — and its latest failed event's detail line", () => {
+  const start = [
+    event("campaign-start", { ts: "t0", waves: [["685"]], slots: 1 }),
+    event("wave-start", { ts: "t1", index: 0, tasks: ["685"] }),
+    event("spawn", { ts: "t2", taskId: "685", running: 1, left: 0 }),
+  ];
+  const green = event("green", { ts: "t3", taskId: "685", branch: "agent/685", commits: [] });
+  const mergeFailed = reduceCampaign([
+    ...start,
+    green,
+    event("failed", { ts: "t4", taskId: "685", detail: "error: Your local changes…\nAborting" }),
+  ]);
+  assert.deepEqual(issueState(mergeFailed, "685"), {
+    lifecycle: { state: "failed", cause: "merge" },
+    outcome: "failed",
+    detail: "Failed (merge): error: Your local changes…",
+    pendingGreen: true,
+  });
+
+  const runFailed = reduceCampaign([...start, event("failed", { ts: "t4", taskId: "685", detail: "run exited 1" })]);
+  assert.deepEqual(issueState(runFailed, "685"), {
+    lifecycle: { state: "failed", cause: "run" },
+    outcome: "failed",
+    detail: "Failed (run): run exited 1",
+  });
+
+  const bare = reduceCampaign([...start, event("failed", { ts: "t4", taskId: "685" })]);
+  assert.equal(bare.details.get("685"), "Failed (run)");
+});
+
+test("an override re-run of a merge failure that fails again fails as run", () => {
+  const reduced = reduceCampaign([
+    event("campaign-start", { ts: "t0", waves: [["685"]], slots: 1 }),
+    event("wave-start", { ts: "t1", index: 0, tasks: ["685"] }),
+    event("spawn", { ts: "t2", taskId: "685", running: 1, left: 0 }),
+    event("green", { ts: "t3", taskId: "685", branch: "agent/685", commits: [] }),
+    event("failed", { ts: "t4", taskId: "685", detail: "error: Your local changes…" }),
+    event("spawn", { ts: "t5", taskId: "685", running: 1, left: 0 }),
+    event("failed", { ts: "t6", taskId: "685", detail: "gate red" }),
+  ]);
+  assert.deepEqual(issueLifecycle(reduced, "685"), { state: "failed", cause: "run" });
+  assert.equal(reduced.details.get("685"), "Failed (run): gate red");
+});

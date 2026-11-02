@@ -517,6 +517,7 @@ test("the issue sheet receives every park reason's answerable fact, and hand-typ
     crash: false,
     stopped: false,
     "outdated-agent": false,
+    cleared: false,
   });
   assert.doesNotMatch(ISSUE_DETAIL_SHEET_SCRIPT, /REDRIVE_ONLY/);
 });

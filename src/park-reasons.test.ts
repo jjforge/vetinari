@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { PARK_REASON_FACTS, recoverySentence, type ParkReason } from "./park-reasons.ts";
+import { FAILURE_CAUSE_FACTS, PARK_REASON_FACTS, recoverySentence, type ParkReason } from "./park-reasons.ts";
 
 // One row per reason, five facts each — the reason-by-question table every surface reads (#685).
 // The moves are today's text, unchanged (#578); only `stopped` has a distinct campaign-level move.
@@ -47,6 +47,7 @@ test("PARK_REASON_FACTS answers every park reason's five facts, one row per reas
       "update the agent CLI in the project's sandbox (`vetinari build` for the default Docker image), then `vetinari redrive`",
       "update the agent CLI in the project's sandbox (`vetinari build` for the default Docker image), then `vetinari redrive`",
     ],
+    cleared: [false, true, false, "`vetinari redrive`", "`vetinari redrive`"],
   };
   const expected = Object.fromEntries(
     Object.entries(rows).map(([reason, [answerable, asksNothing, writesParkedRecord, issueMove, campaignMove]]) => [
@@ -64,6 +65,19 @@ test("recoverySentence names the issue, capitalises the move and ends it with a 
     recoverySentence(PARK_REASON_FACTS.stopped.issueMove, "12"),
     "`vetinari redrive` to resume the campaign, or `vetinari run 12` for a standalone run.",
   );
+});
+
+test("FAILURE_CAUSE_FACTS carries each failure cause's move, rendered through recoverySentence", () => {
+  assert.deepEqual(FAILURE_CAUSE_FACTS, {
+    run: { move: "read the run log, then `vetinari prune <id>` or `vetinari redrive --override`" },
+    merge: { move: "fix the checkout, then `vetinari redrive`" },
+  });
+  assert.equal(
+    recoverySentence(FAILURE_CAUSE_FACTS.run.move, "685"),
+    "Read the run log, then `vetinari prune 685` or `vetinari redrive --override`.",
+  );
+  assert.equal(recoverySentence(FAILURE_CAUSE_FACTS.merge.move, "685"), "Fix the checkout, then `vetinari redrive`.");
+  assert.equal(recoverySentence(PARK_REASON_FACTS.cleared.campaignMove, "685"), "`vetinari redrive`.");
 });
 
 test("the .toString() copy of recoverySentence shipped to the dashboard behaves as the import (#578)", () => {

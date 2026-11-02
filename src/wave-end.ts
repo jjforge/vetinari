@@ -43,8 +43,9 @@ interface WaveEndFacts {
   stranded: StrandedImpact[];
 }
 
-/** The reasons a wave's drain can park on — a `crash` is found by reconciliation, never decided here. */
-export type WaveEndParkReason = Exclude<ParkReason, "crash">;
+/** The reasons a wave's drain can park on — a `crash` is found by reconciliation and a `cleared` hold
+ * is folded after a prune, so neither is ever decided here. */
+export type WaveEndParkReason = Exclude<ParkReason, "crash" | "cleared">;
 
 export type WaveEnd = WaveEndFacts & ({ status: "completed" } | { status: "failed" } | { status: "parked"; reason: WaveEndParkReason });
 

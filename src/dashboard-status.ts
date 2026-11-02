@@ -211,9 +211,20 @@ export function buildStatus(cfg: ResolvedConfig, opts: { liveness?: CampaignLive
     // A red-base wave-park is the wave's own reason (design §2.3): its members keep their
     // lifecycle (a merged member stays completed), so the hold shows only on the wave.
     const redBase = wave.some((issueNumber) => read.redBase.has(issueNumber));
-    // An operator stop is likewise the wave's own hold, shown only on the wave.
+    // An operator stop is likewise the wave's own hold, shown only on the wave — as are a prune's
+    // `cleared` hold and a between-waves `crash` on the next unrun wave.
     const stopped = wave.some((issueNumber) => read.stopped.has(issueNumber));
-    const waveReason: ParkReason | undefined = redBase ? "red-base" : stopped ? "stopped" : undefined;
+    const cleared = wave.some((issueNumber) => read.cleared.has(issueNumber));
+    const crashed = wave.some((issueNumber) => read.crashed.has(issueNumber));
+    const waveReason: ParkReason | undefined = redBase
+      ? "red-base"
+      : stopped
+        ? "stopped"
+        : cleared
+          ? "cleared"
+          : crashed
+            ? "crash"
+            : undefined;
     // `closed` is the reducer's `closedWaves` membership carried onto the display wave —
     // the wave actually closed (its gates ran and `wave-done` logged, with no conflict-parked
     // member), which lags the `completed` fold. Keyed on member id (via `closedIssueNumbers`)
@@ -232,7 +243,7 @@ export function buildStatus(cfg: ResolvedConfig, opts: { liveness?: CampaignLive
     const timeSplit = wave.map((issueNumber) => timeSplits.get(issueNumber)).find((split) => split !== undefined);
     return {
       index,
-      status: waveState(issues, { redBase, stopped }),
+      status: waveState(issues, { redBase, stopped, cleared, crashed }),
       ...(waveReason ? { reason: waveReason } : {}),
       closed,
       ...(prunedWave ? { pruned: true } : {}),

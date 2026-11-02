@@ -21,12 +21,21 @@ import { computeRegistryDedup, gatewayConfigDir, listProjects, removePointer } f
 import { listDockerBridgeSubnets } from "./docker-peers.ts";
 import { gateway } from "./gateway.ts";
 import { defaultGatewayServiceIO, gatewayServiceUnsupported, runGatewayService } from "./gateway-service.ts";
-import { resolvedGatewayUnit, systemdUnitPath, writeGatewayUnit } from "./migrate.ts";
+import {
+  applyLayoutMigration,
+  computeLayoutMigration,
+  describeMigration,
+  resolvedGatewayUnit,
+  scanLayout,
+  systemdUnitPath,
+  writeGatewayUnit,
+} from "./migrate.ts";
 import { serveAllStatus } from "./status.ts";
 
 /** The `Command` kinds `dispatchHost` owns; every other kind is a project command for `dispatch`. */
 export type HostCommand =
-  Extract<Command, { kind: "changelog" | "registry" | "host" | "tidy" | "gateway" | "status" | "help" }> | { kind: "usage"; missing: true };
+  | Extract<Command, { kind: "changelog" | "registry" | "host" | "tidy" | "gateway" | "status" | "init" | "migrate" | "install" | "help" }>
+  | { kind: "usage"; missing: true };
 
 /** Does `cmd` run before the config load, through `dispatchHost`? */
 export function isHostCommand(cmd: Command): cmd is HostCommand {
@@ -37,6 +46,9 @@ export function isHostCommand(cmd: Command): cmd is HostCommand {
     case "tidy":
     case "gateway":
     case "status":
+    case "init":
+    case "migrate":
+    case "install":
     case "help":
       return true;
     case "usage":
@@ -89,6 +101,8 @@ export interface HostDeps {
   listDockerBridgeSubnets: () => Promise<string[]>;
   /** Park a server that must stay up: never resolves for real; a test's resolves. */
   waitForever: () => Promise<void>;
+  scanLayout: typeof scanLayout;
+  applyLayoutMigration: typeof applyLayoutMigration;
 }
 
 /** The real effects `src/cli.mts` runs a host command with. */
@@ -133,6 +147,8 @@ export function defaultHostDeps(): HostDeps {
     serveAllStatus,
     listDockerBridgeSubnets: () => listDockerBridgeSubnets(),
     waitForever: () => new Promise<never>(() => {}),
+    scanLayout,
+    applyLayoutMigration,
   };
 }
 
@@ -151,6 +167,8 @@ export async function dispatchHost(cmd: HostCommand, deps: HostDeps): Promise<vo
       return gatewayCommand(cmd, deps);
     case "status":
       return statusCommand(cmd, deps);
+    case "migrate":
+      return migrate(cmd, deps);
     case "help":
       // Help is not a refusal (ADR: CLI exit codes): usage on stdout, no exit code set.
       deps.log(renderUsage());
@@ -407,4 +425,30 @@ async function statusCommand(cmd: Extract<Command, { kind: "status" }>, deps: Ho
   // serveAllStatus resolves once it is listening; the server must then stay up, so park
   // here instead of returning (the CLI exits once this resolves, killing the server).
   await deps.waitForever();
+}
+
+/**
+ * `migrate` moves cwd's files from a deprecated layout onto `vetinari/` +
+ * `.vetinari.local/`. It runs before the config load because a not-yet-migrated
+ * project's config lives in a deprecated location (or is what it is about to move).
+ */
+function migrate(cmd: Extract<Command, { kind: "migrate" }>, deps: HostDeps): void {
+  const dir = deps.cwd();
+  const plan = computeLayoutMigration(deps.scanLayout(dir));
+  deps.log(describeMigration(plan));
+  // Conflicts refuse the migration: its plan is printed above (conflicts included), then
+  // exit 4 (refused). The plan stays on stdout — the operator asked for it.
+  if (plan.conflicts.length) {
+    deps.setExitCode(4);
+    return;
+  }
+  if (cmd.dryRun) {
+    deps.log("\n(dry run — nothing was changed)");
+    return;
+  }
+  const result = deps.applyLayoutMigration(dir, plan);
+  const did: string[] = [];
+  if (result.moved.length) did.push(`moved ${result.moved.length} path(s)`);
+  if (result.gitignoreUpdated) did.push("updated .gitignore");
+  if (did.length) deps.log(`\nMigrated: ${did.join(", ")}.`);
 }

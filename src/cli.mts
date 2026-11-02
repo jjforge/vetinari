@@ -29,7 +29,6 @@ import { expandSelection, makeAskUnderspecified, runCampaignPlan, runFilesetChec
 import { runGraft } from "./graft.ts";
 import { runReplan } from "./replan.ts";
 import { Refusal, handleCliError, nativeWindowsRefusal } from "./refusal.ts";
-import { applyLayoutMigration, computeLayoutMigration, describeMigration, scanLayout } from "./migrate.ts";
 import { applyInit, computeInit, describeInit, LOCAL_DIR, offerGithubLabels, scanInit } from "./init.ts";
 import {
   applyPathInstall,
@@ -204,28 +203,6 @@ if (mode === "init") {
       );
     }
   }
-  process.exit(0);
-}
-
-// migrate operates purely on the filesystem layout of cwd — it must run BEFORE
-// the strict config load, since a not-yet-migrated project's config lives in a
-// deprecated location (or is what we are about to move into place).
-if (mode === "migrate") {
-  const dryRun = rest.includes("--dry-run");
-  const plan = computeLayoutMigration(scanLayout(process.cwd()));
-  console.log(describeMigration(plan));
-  // Conflicts refuse the migration: its plan is printed above (conflicts included), then
-  // exit 4 (refused). The plan stays on stdout — the operator asked for it.
-  if (plan.conflicts.length) process.exit(4);
-  if (dryRun) {
-    console.log("\n(dry run — nothing was changed)");
-    process.exit(0);
-  }
-  const result = applyLayoutMigration(process.cwd(), plan);
-  const did: string[] = [];
-  if (result.moved.length) did.push(`moved ${result.moved.length} path(s)`);
-  if (result.gitignoreUpdated) did.push("updated .gitignore");
-  if (did.length) console.log(`\nMigrated: ${did.join(", ")}.`);
   process.exit(0);
 }
 

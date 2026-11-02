@@ -50,6 +50,8 @@ function makeHostDeps(overrides: Partial<HostDeps> = {}) {
     serveAllStatus: () => Promise.reject(new Error("no status server in this fake")),
     listDockerBridgeSubnets: () => Promise.resolve([]),
     waitForever: () => Promise.resolve(),
+    scanLayout: () => ({}),
+    applyLayoutMigration: () => assert.fail("no layout migration in this fake"),
     ...overrides,
   };
   return { deps, logged, errored, exitCodes, collectCalls };
@@ -321,6 +323,9 @@ test("help, a missing mode and the moved host commands run before the config loa
     ["gateway", "install"],
     ["gateway", "status"],
     ["status"],
+    ["init"],
+    ["migrate", "--dry-run"],
+    ["install", "--dir"],
   ]) {
     assert.equal(isHostCommand(parseArgs(argv)), true, argv.join(" "));
   }
@@ -632,4 +637,50 @@ test("status with --host given no value rejects with the Refusal and serves noth
       JSON.stringify(args),
     );
   }
+});
+
+// migrate: a legacy `.sandcastle/config.mts` whose move lands in `vetinari/`, on a
+// .gitignore that already ignores both dirs — so the plan is one move.
+const legacyLayout = { legacyConfig: ".sandcastle/config.mts", oldState: ["config.mts"], gitignore: ".vetinari.local/\n.sandcastle/\n" };
+const migratePlanText = "Moves (1):\n  .sandcastle/config.mts → vetinari/config.mts";
+
+test("migrate --dry-run prints cwd's plan and changes nothing", async () => {
+  const scanned: string[] = [];
+  const { deps, logged, exitCodes } = makeHostDeps({
+    scanLayout: (dir) => (scanned.push(dir), legacyLayout),
+    applyLayoutMigration: () => assert.fail("a dry run applies nothing"),
+  });
+  await dispatchHost({ kind: "migrate", dryRun: true }, deps);
+  assert.deepEqual(scanned, ["/repo"]);
+  assert.deepEqual(logged, [migratePlanText, "\n(dry run — nothing was changed)"]);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("migrate applies cwd's plan and says what it did", async () => {
+  const applied: Array<[string, unknown]> = [];
+  const { deps, logged, exitCodes } = makeHostDeps({
+    scanLayout: () => legacyLayout,
+    applyLayoutMigration: (dir, plan) => {
+      applied.push([dir, plan]);
+      return { moved: plan.moves, gitignoreUpdated: true };
+    },
+  });
+  await dispatchHost({ kind: "migrate", dryRun: false }, deps);
+  assert.deepEqual(applied, [
+    ["/repo", { moves: [{ from: ".sandcastle/config.mts", to: "vetinari/config.mts" }], gitignore: undefined, conflicts: [] }],
+  ]);
+  assert.deepEqual(logged, [migratePlanText, "\nMigrated: moved 1 path(s), updated .gitignore."]);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("migrate with a conflicting destination prints the refused plan, applies nothing and exits 4", async () => {
+  const { deps, logged, exitCodes } = makeHostDeps({
+    scanLayout: () => ({ ...legacyLayout, existing: ["vetinari/config.mts"] }),
+    applyLayoutMigration: () => assert.fail("a conflict applies nothing"),
+  });
+  await dispatchHost({ kind: "migrate", dryRun: false }, deps);
+  assert.deepEqual(logged, [
+    "migrate REFUSED — 1 destination(s) already exist:\n  ✗ vetinari/config.mts\nMove or remove them, then re-run. Nothing will be changed until they are gone.",
+  ]);
+  assert.deepEqual(exitCodes, [4]);
 });

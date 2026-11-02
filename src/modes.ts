@@ -8,7 +8,7 @@ import { runGates } from "./gate.ts";
 import { readSlowGateLogs, slowGatesAtSettle } from "./slow-gates.ts";
 import { agentSelectionFor, makeSandbox, type Sandbox } from "./sandbox.ts";
 import { branchHasCommits, collectWaveChangelog, currentBranch, integrateGreens, purgeBranches } from "./merge.ts";
-import { integrateCampaignWave, type CampaignWaveIntegration } from "./wave-integration.ts";
+import { answeredIn, freshCampaignRead, integrateCampaignWave, type CampaignWaveIntegration } from "./wave-integration.ts";
 import {
   childStart,
   decodeChildExit,
@@ -23,8 +23,8 @@ import {
   type ChildStart,
   type ChildVerdict,
 } from "./child-run.ts";
-import { clearParked, enqueueOutbound, hasParked, isAnswered, listParked, readParked, scanParked, type ParkReason } from "./state.ts";
-import { admissionOf, readCampaign } from "./campaign-read.ts";
+import { clearParked, enqueueOutbound, listParked, type ParkReason } from "./state.ts";
+import { admissionOf } from "./campaign-read.ts";
 import { strandedByConflict, resumeIndex, type StrandedImpact } from "./prune.ts";
 import { normalize } from "./issue-id.ts";
 import { notice, type Notice } from "./notice.ts";
@@ -426,8 +426,9 @@ async function stoppedRunOutcome(
   const verdict = sinceSpawn.findLast((e) => e.event === "green" || e.event === "parked" || e.event === "failed")?.event;
   if (verdict === "green" || verdict === "parked") return { kind: verdict };
   if (verdict === "failed") return failedVerdict(signal);
-  if (hasParked(cfg, taskId)) {
-    const { reason, detail } = readParked(cfg, taskId, { requireSession: false });
+  const read = freshCampaignRead(cfg);
+  if (read.hasRecord(taskId)) {
+    const { reason, detail } = read.record(taskId)!;
     cfg.log.log("parked", { taskId, reason, ...(detail ? { detail } : {}) });
     return { kind: "parked" };
   }
@@ -506,8 +507,10 @@ export async function queue(
       // and clears the record. Runs at the head of every `fill`, so a sibling's exit (or the
       // ceiling poll) is what drives a mid-drain re-admission (design §5 step 3).
       const readmit = () => {
+        if (!parkedWithRecord.size) return;
+        const read = freshCampaignRead(cfg);
         for (const id of [...parkedWithRecord]) {
-          if (isAnswered(cfg, id)) {
+          if (answeredIn(read, id)) {
             parkedWithRecord.delete(id);
             delete outcomes[id];
             readmitted.add(id);
@@ -554,7 +557,7 @@ export async function queue(
               // though the run itself logged no verdict.
               if (verdict.kind === "failed") cfg.log.log("failed", { taskId: next, detail: verdict.detail });
               // A park with a live record is re-admittable if that record is later answered.
-              if (outcomes[next] === "parked" && hasParked(cfg, next)) parkedWithRecord.add(next);
+              if (outcomes[next] === "parked" && freshCampaignRead(cfg).hasRecord(next)) parkedWithRecord.add(next);
               fill();
             })
             // A throw in the bookkeeping itself fails the drain rather than going unhandled.
@@ -653,8 +656,8 @@ export function autoPruneNotice(project: string, waveNumber: number, impacts: St
 const GRACE_POLL_MS = 1000;
 
 /**
- * Wait up to `seconds` for an answer to land for one of `parkedIds` — its on-disk parked
- * record vanishing — resolving as soon as one does, or when the window elapses. Injected on
+ * Wait up to `seconds` for an answer to land for one of `parkedIds` — an `answer` delivered
+ * into its on-disk parked record — resolving as soon as one does, or when the window elapses. Injected on
  * `CampaignDeps` so the wave-boundary grace window (design §5 step 5) is drivable without real
  * time; the default polls the records. The caller re-checks the records afterwards to decide
  * which members to re-admit, so this resolves `void` whichever way the window ended. `stopping`
@@ -667,7 +670,9 @@ export const graceWaitForAnswer: GraceWaiter = (cfg, parkedIds, seconds, stoppin
   new Promise((resolve) => {
     const deadline = Date.now() + seconds * 1000;
     const tick = () => {
-      if (stopping() || parkedIds.some((id) => isAnswered(cfg, id))) return resolve();
+      if (stopping()) return resolve();
+      const read = freshCampaignRead(cfg);
+      if (parkedIds.some((id) => answeredIn(read, id))) return resolve();
       const left = deadline - Date.now();
       if (left <= 0) return resolve();
       setTimeout(tick, Math.min(GRACE_POLL_MS, left));
@@ -1090,8 +1095,7 @@ async function drainCampaignWave(
     // without a rerun, a held park re-parks the wave, a refused (failed) member stops the campaign
     // as failed again unless `--override` re-runs it fresh, and a crash with committed work on a
     // resumable provider resumes its session. A torn parked record refuses here, before any spawn.
-    const scan = scanParked(cfg);
-    const read = readCampaign(readEventLog(cfg), scan.records, "live", scan.unreadable);
+    const read = freshCampaignRead(cfg);
     const { resumable } = agentSelectionFor(cfg);
     const branchHasCommitsFor = deps.branchHasCommits ?? branchHasCommits;
     const toRun: string[] = [];
@@ -1121,7 +1125,7 @@ async function drainCampaignWave(
 /**
  * Grace window at the wave boundary (design §5 step 5): a member parked as question/stalled
  * may still be answered. Hold the drained wave open up to `parkGraceSeconds`; an answer that
- * lands (its parked record cleared) re-admits the member so it re-runs and merges in THIS
+ * lands (delivered into its parked record's `answer`) re-admits the member so it re-runs and merges in THIS
  * wave, and expiry falls through to the normal park-and-stop below. `conflict`/`red-base`
  * parks are integration-time states, decided after this point, so they never wait here. A
  * merge-conflict retry that parks a question gets the same window (design §6).
@@ -1131,8 +1135,8 @@ async function holdCampaignForAnswers(c: CampaignRunContext, members: string[]):
   const graceSeconds = cfg.parkGraceSeconds ?? 0;
   // An `outdated-agent` member (#444) has nothing to answer, so it is never waited on.
   const outdatedAgentIds = new Set(
-    listParked(cfg)
-      .filter((r) => r.reason === "outdated-agent")
+    freshCampaignRead(cfg)
+      .records.filter((r) => r.reason === "outdated-agent")
       .map((r) => normalize(r.taskId)),
   );
   const parkedNow = members.filter((t) => s.outcomes[t] === "parked" && !outdatedAgentIds.has(normalize(t)));
@@ -1141,7 +1145,8 @@ async function holdCampaignForAnswers(c: CampaignRunContext, members: string[]):
   if (!parkedNow.length || graceSeconds <= 0 || stop.stopRequested()) return;
   cfg.log.log("grace-wait", { seconds: graceSeconds, tasks: parkedNow });
   await deps.grace(cfg, parkedNow, graceSeconds, stop.stopRequested);
-  const revived = parkedNow.filter((t) => isAnswered(cfg, t));
+  const answered = freshCampaignRead(cfg);
+  const revived = parkedNow.filter((t) => answeredIn(answered, t));
   // A stop requested during the wait re-admits nothing: the campaign parks with the member held.
   // The re-admit is a drain like any other, so a `--now` during it signals the re-run (#461).
   if (revived.length && !stop.stopRequested()) {
@@ -1183,7 +1188,7 @@ async function resolveCampaignWave(
     tasks,
     outcomes: s.outcomes,
     integration,
-    records: heldOnMembers ? listParked(cfg) : [],
+    records: heldOnMembers ? freshCampaignRead(cfg).records : [],
     operatorStop: stoppedNow ? { signal: stop.stopSignal()! } : undefined,
     stranded: held ? await strandConflictDependents(c, total, conflictParked) : [],
     failures: failedTasks.length ? waveFailuresFromLog(cfg, failedTasks) : {},

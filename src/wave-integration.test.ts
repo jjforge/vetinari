@@ -190,6 +190,21 @@ test("a park answered after the drain is re-admitted with its answer and its gre
   assert.equal(run.state.outcomes["102"], "green");
 });
 
+test("a late re-admit skips an answered `outdated-agent` member and re-runs only the answerable one", async () => {
+  const outcomes = { "101": "green", "102": "parked", "103": "parked" };
+  const { cfg, run, integrated, reruns } = fakeRun(outcomes, [{ merged: ["101"] }, { merged: ["102"] }]);
+  answerLate(cfg, "102");
+  writeParkedRecord(cfg, { taskId: "103", reason: "outdated-agent", branch: "agent/103", question: "rebuild" });
+  answerParked(cfg, "103", "rebuilt");
+
+  const result = await integrateCampaignWave(run, wave(["101", "102", "103"]));
+
+  assert.deepEqual(reruns, [{ ids: ["102"], prompts: {} }]);
+  assert.deepEqual(integrated, [["101"], ["102"]]);
+  assert.deepEqual(result.merged, ["101", "102"]);
+  assert.equal(run.state.outcomes["103"], "parked");
+});
+
 test("a late re-admit's collision parks `conflict` at once, with no retry", async () => {
   const { cfg, run, reruns } = fakeRun({ "101": "green", "102": "parked" }, [{ merged: ["101"] }, { conflicts: [conflictOn("102")] }]);
   answerLate(cfg, "102");

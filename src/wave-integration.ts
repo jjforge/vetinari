@@ -12,11 +12,26 @@ import { agentSelectionFor } from "./sandbox.ts";
 import { parkMergeConflict, type IntegrateResult, type MergeConflict, type integrateGreens } from "./merge.ts";
 import { mergeConflictPrompt, perMergeCheckPrompt } from "./loop.ts";
 import { defaultFileSet, hasFileSetMarker, ticketProse } from "./fileset.ts";
-import { isAnswered, listParked } from "./state.ts";
+import { scanParked } from "./state.ts";
+import { readCampaign, type CampaignRead } from "./campaign-read.ts";
 import { normalize } from "./issue-id.ts";
 import { readEventLog, reduceCampaign } from "./status.ts";
 import type { Reporter } from "./report.ts";
 import type { CampaignStop } from "./campaign-stop.ts";
+
+/**
+ * A fresh `live` read of the campaign — the event log and every parked record as they stand now —
+ * for a campaign-loop decision about its parked members. Built anew at each decision point (and
+ * each grace poll), so it never answers from a stale snapshot. Only `record(id)` reads a record's
+ * contents, so a torn record refuses exactly where its contents are needed.
+ */
+export function freshCampaignRead(cfg: ResolvedConfig): CampaignRead {
+  const scan = scanParked(cfg);
+  return readCampaign(readEventLog(cfg), scan.records, "live", scan.unreadable);
+}
+
+/** Whether `taskId`'s parked record holds a delivered answer; a torn record throws its `Refusal`. */
+export const answeredIn = (read: CampaignRead, taskId: string): boolean => read.hasRecord(taskId) && read.record(taskId)?.answer != null;
 
 /**
  * Re-run `taskIds` in this wave and return their outcomes, keyed as `queue` reports them — the
@@ -171,12 +186,9 @@ async function retryCampaignConflicts(run: WaveIntegrationRun, conflicts: MergeC
 async function readmitLateAnswers(run: WaveIntegrationRun, tasks: string[]): Promise<IntegrateResult | undefined> {
   const { cfg, stop, state: s } = run;
   // An `outdated-agent` member (#444) has nothing to answer.
-  const outdatedAgentIds = new Set(
-    listParked(cfg)
-      .filter((r) => r.reason === "outdated-agent")
-      .map((r) => normalize(r.taskId)),
-  );
-  const answered = tasks.filter((t) => s.outcomes[t] === "parked" && !outdatedAgentIds.has(normalize(t)) && isAnswered(cfg, t));
+  const read = freshCampaignRead(cfg);
+  const outdatedAgentIds = new Set(read.records.filter((r) => r.reason === "outdated-agent").map((r) => normalize(r.taskId)));
+  const answered = tasks.filter((t) => s.outcomes[t] === "parked" && !outdatedAgentIds.has(normalize(t)) && answeredIn(read, t));
   if (!answered.length) return undefined;
   const ran = await stop.drain(() => run.rerun(answered, {}, {}));
   s.outcomes = { ...s.outcomes, ...ran };

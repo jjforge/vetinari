@@ -2420,6 +2420,53 @@ test("an answered park re-admitted mid-drain spawns without the conflict prompt 
   assert.deepEqual(outcomes, { "101": "green", "102": "green" });
 });
 
+// Drive `queue` so member 102 parks with a record while sibling 101 runs, then `meanwhile` acts on
+// that record before 101 exits and drives the re-admit check; resolves to the drain's settlement.
+const queueParkedWhileSiblingRuns = async (t: TestContext, cfg: ResolvedConfig, meanwhile: () => void) => {
+  // The slot poll is mocked: a drain that fails leaves it armed, and a real one would keep the run alive.
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const host: HostCeiling = { configDir: join(cfg.stateDir, "host"), ceiling: 4, weight: 1 };
+  let release101!: (code: number) => void;
+  const spawns: string[] = [];
+  const spawnRun: RunSpawner = (taskId) => {
+    spawns.push(taskId);
+    if (taskId === "101") return new Promise<number>((r) => (release101 = r));
+    seedParkedRecord(cfg, "102");
+    return Promise.resolve(2);
+  };
+  const draining = silenceConsole(() => queue(cfg, ["101", "102"], host, undefined, spawnRun));
+  while (!hasParked(cfg, "102")) await tick();
+  await tick();
+  meanwhile();
+  release101(0);
+  const settled: { outcomes?: Record<string, string>; error?: unknown } = await draining.then(
+    (outcomes) => ({ outcomes }),
+    (error: unknown) => ({ error }),
+  );
+  return { ...settled, spawns };
+};
+
+test("a parked member whose record is removed mid-drain without an answer is not re-queued", async (t) => {
+  const cfg = harnessCfg(mkdtempSync(join(tmpdir(), "vetinari-queue-removed-unanswered-")));
+
+  const { outcomes, spawns } = await queueParkedWhileSiblingRuns(t, cfg, () => clearParked(cfg, "102"));
+
+  assert.deepEqual(spawns, ["101", "102"], "102 spawned once — never re-admitted");
+  assert.deepEqual(outcomes, { "101": "green", "102": "parked" });
+});
+
+test("a torn parked record for a parked member fails the mid-drain re-admit check loudly, leaving the record as it is (#574)", async (t) => {
+  const cfg = harnessCfg(mkdtempSync(join(tmpdir(), "vetinari-queue-torn-readmit-")));
+  const path = join(cfg.parkedDir, "102.json");
+
+  const { error, spawns } = await queueParkedWhileSiblingRuns(t, cfg, () => writeFileSync(path, '{"taskId": "10'));
+
+  assert.ok(error instanceof Refusal, `the drain refuses: ${String(error)}`);
+  assert.match(error.message, /parked record .*102\.json is unreadable/);
+  assert.deepEqual(spawns, ["101", "102"], "nothing re-admitted on a record it could not read");
+  assert.equal(readFileSync(path, "utf8"), '{"taskId": "10', "the torn record is untouched");
+});
+
 test("a child killed by a signal with no stop requested is still a failure, named by the signal (#464)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "vetinari-queue-sigkill-"));
   const cfg = harnessCfg(dir);
@@ -2782,6 +2829,19 @@ test("an answered re-admit a --now stop kills before it consumed its record keep
   );
 });
 
+test("a --now stop that kills a member holding a torn parked record fails it loudly rather than overwriting the record (#574)", async () => {
+  const cfg = harnessCfg(mkdtempSync(join(tmpdir(), "vetinari-stop-now-killed-torn-")));
+  mkdirSync(cfg.parkedDir, { recursive: true });
+  const path = join(cfg.parkedDir, "101.json");
+  writeFileSync(path, '{"taskId": "10');
+
+  const outcomes = await queueKilledByStop(cfg, "SIGTERM");
+
+  assert.match(outcomes["101"] ?? "", /^error\(.*parked record .*101\.json is unreadable/s);
+  assert.equal(readFileSync(path, "utf8"), '{"taskId": "10', "the torn record is untouched");
+  assert.ok(!readEventLog(cfg).some((e) => e.event === "parked"), "no park logged off a record it could not read");
+});
+
 test("a redrive of a `stopped` member a --now stop kills before it consumed its record keeps that record and its session (#464)", async () => {
   const cfg = harnessCfg(mkdtempSync(join(tmpdir(), "vetinari-stop-now-killed-stopped-")));
   mkdirSync(cfg.parkedDir, { recursive: true });
@@ -2959,6 +3019,87 @@ test("graceWaitForAnswer resolves as soon as the campaign is stopping, without w
   const t0 = Date.now();
   await graceWaitForAnswer(cfg, ["102"], 30, () => stopping);
   assert.ok(Date.now() - t0 < 5000, "the 30s window was cut short");
+});
+
+test("graceWaitForAnswer resolves as soon as an answer is delivered to a waited-on record mid-window", async () => {
+  const cfg = harnessCfg(mkdtempSync(join(tmpdir(), "vetinari-grace-answer-lands-")));
+  seedParkedRecord(cfg, "102");
+  seedParkedRecord(cfg, "103");
+  setTimeout(() => answerParked(cfg, "103", "use approach A"), 50);
+  const t0 = Date.now();
+  await graceWaitForAnswer(cfg, ["102", "103"], 30, () => false);
+  assert.ok(Date.now() - t0 < 5000, "the 30s window was cut short by the answer");
+  assert.ok(hasParked(cfg, "103"), "the answer is delivered into the record, which stays");
+});
+
+test("graceWaitForAnswer resolves at the deadline when no answer lands", async () => {
+  const cfg = harnessCfg(mkdtempSync(join(tmpdir(), "vetinari-grace-deadline-")));
+  seedParkedRecord(cfg, "102");
+  const t0 = Date.now();
+  await graceWaitForAnswer(cfg, ["102"], 1.2, () => false);
+  const waited = Date.now() - t0;
+  assert.ok(waited >= 1150 && waited < 5000, `the full window ran, then the wait ended (${waited}ms)`);
+});
+
+test("grace window: an answered member is re-admitted, an `outdated-agent` member is never waited on or re-admitted even when answered (#444)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vetinari-grace-outdated-answered-"));
+  const cfg = harnessCfg(dir);
+  cfg.parkGraceSeconds = 30;
+  const host: HostCeiling = { configDir: join(dir, "host"), ceiling: 4, weight: 1 };
+  const spawns: string[] = [];
+  const spawnRun: RunSpawner = async (id) => {
+    spawns.push(id);
+    if (id === "103") {
+      writeOutdatedAgentRecord(cfg, "103");
+      return 2;
+    }
+    if (spawns.filter((s) => s === "102").length === 1) {
+      seedParkedRecord(cfg, "102");
+      return 2;
+    }
+    clearParked(cfg, "102"); // the re-admitted child consumes the answered record
+    return 0;
+  };
+  const waitedOn: string[][] = [];
+  const deps: CampaignDeps = {
+    ...gitFreeDeps(cfg, spawnRun),
+    grace: async (c, ids) => {
+      waitedOn.push(ids);
+      answerParked(c, "102", "use approach A");
+      answerParked(c, "103", "rebuilt");
+    },
+  };
+
+  assert.equal(await silenceConsole(() => campaign(cfg, [["101", "102", "103"]], host, "harness", {}, deps)), "parked");
+  assert.deepEqual(waitedOn, [["102"]], "only the answerable member is waited on");
+  assert.deepEqual(spawns.sort(), ["101", "102", "102", "103"], "102 re-admitted; 103 held on its record");
+});
+
+test("grace window: a stop requested during the wait re-admits nothing, even a member answered in it (#461)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vetinari-grace-stop-answered-"));
+  const cfg = harnessCfg(dir);
+  cfg.parkGraceSeconds = 30;
+  const host: HostCeiling = { configDir: join(dir, "host"), ceiling: 4, weight: 1 };
+  const spawns: string[] = [];
+  const spawnRun: RunSpawner = async (id) => {
+    spawns.push(id);
+    if (id === "102") {
+      seedParkedRecord(cfg, "102");
+      return 2;
+    }
+    return 0;
+  };
+  const stop = stopDeps({
+    ...gitFreeDeps(cfg, spawnRun),
+    grace: async (c, ids) => {
+      for (const id of ids) answerParked(c, id, "use approach A");
+      stop.h.fire("SIGINT");
+    },
+  });
+
+  assert.equal(await silenceConsole(() => campaign(cfg, [["101", "102"], ["103"]], host, undefined, {}, stop.deps)), "parked");
+  assert.deepEqual(spawns.sort(), ["101", "102"], "the answered member waits for the next run, not this one");
+  assert.ok(isAnswered(cfg, "102"), "its answer is kept for the redrive to consume");
 });
 
 test("childSpawnOptions puts a child run in its own process group and carries VETINARI_CHILD (#403)", () => {

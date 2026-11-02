@@ -549,7 +549,7 @@ const captureLines = async <T>(fn: () => Promise<T>): Promise<string[]> => {
 // `spawnRun` varies per test — it stands in for the spawned child `run`.
 const gitFreeDeps = (cfg: ResolvedConfig, spawnRun: CampaignDeps["spawnRun"]): CampaignDeps => ({
   spawnRun,
-  integrate: async (_cfg, greens) => ({ merged: greens, conflicts: [] }),
+  integrate: async (_cfg, greens) => ({ merged: greens, alreadyMerged: [], conflicts: [], mergeFailed: [] }),
   collectChangelog: () => ({ collected: [], committed: false }),
   currentBranch: () => cfg.baseBranch,
   // Default grace is a no-op that resolves at once — a wave never blocks a test on real time.
@@ -606,7 +606,7 @@ test("the campaign lease spans the whole campaign — it is live during integrat
     integrate: async (_cfg, greens) => {
       liveAtIntegrate.push(projectHasLiveCampaign(host.configDir, cfg.project));
       leaseAtIntegrate.push(readLeases(host.configDir).find((l) => l.pid === process.pid));
-      return { merged: greens, conflicts: [] };
+      return { merged: greens, alreadyMerged: [], conflicts: [], mergeFailed: [] };
     },
   };
 
@@ -856,11 +856,11 @@ test("a redrive of a campaign does not reprint a history flag an earlier settle 
 const integrateLoggingBaseGate =
   (cfg: ResolvedConfig, ...seconds: number[]): CampaignDeps["integrate"] =>
   async (_cfg, greens) => {
-    if (!greens.length) return { merged: [], conflicts: [] }; // nothing new merged: no base gate (merge.ts)
+    if (!greens.length) return { merged: [], alreadyMerged: [], conflicts: [], mergeFailed: [] }; // nothing new merged: no base gate (merge.ts)
     for (const taskId of greens) cfg.log.log("merged", { taskId, branch: `agent/${taskId}` });
     for (const s of seconds) cfg.log.log("gate-result", { cmd: "make test", exitCode: 0, seconds: s, outFile: "o" });
     cfg.log.log("base-gate", { green: true });
-    return { merged: greens, conflicts: [] };
+    return { merged: greens, alreadyMerged: [], conflicts: [], mergeFailed: [] };
   };
 const greenAfterGate: (cfg: ResolvedConfig) => CampaignDeps["spawnRun"] = (cfg) => async (taskId) => {
   logGateResult(cfg, taskId, 30);
@@ -1188,7 +1188,7 @@ const recordingDeps = (
   integrate: async (_cfg, greens, _deps, _index, opts) => {
     integrated.push(greens);
     regates.push(opts?.regate);
-    return { merged: greens, conflicts: [] };
+    return { merged: greens, alreadyMerged: [], conflicts: [], mergeFailed: [] };
   },
   collectChangelog: () => ({ collected: [], committed: false }),
   currentBranch: () => cfg.baseBranch,
@@ -1251,6 +1251,7 @@ test("the redrive event carries fromWave, landed, and skipped (design §2.1, §7
         merged: greens.filter((g) => g !== "101"),
         alreadyMerged: greens.filter((g) => g === "101"),
         conflicts: [],
+        mergeFailed: [],
       };
     },
     collectChangelog: () => ({ collected: [], committed: false }),
@@ -1303,7 +1304,7 @@ test("a green re-gate of a red-base wave fires onIssueMerged for every member al
   seedRedBaseParkedWave(cfg);
 
   const regates: (boolean | undefined)[] = [];
-  const deps = regateDeps(cfg, { merged: [], alreadyMerged: ["101", "102"], conflicts: [] }, regates);
+  const deps = regateDeps(cfg, { merged: [], alreadyMerged: ["101", "102"], conflicts: [], mergeFailed: [] }, regates);
   await silenceConsole(() => campaign(cfg, [], host, undefined, { resume: true }, deps));
 
   assert.deepEqual(regates, [true], "the red-base wave was re-entered with regate set");
@@ -1320,7 +1321,7 @@ test("a re-gate of a red-base wave that is still red fires onIssueMerged for no 
   const regates: (boolean | undefined)[] = [];
   const deps = regateDeps(
     cfg,
-    { merged: [], alreadyMerged: ["101", "102"], conflicts: [], parked: { reason: "red-base", detail: "GATE FAILED" } },
+    { merged: [], alreadyMerged: ["101", "102"], conflicts: [], mergeFailed: [], parked: { reason: "red-base", detail: "GATE FAILED" } },
     regates,
   );
   await silenceConsole(() => campaign(cfg, [], host, undefined, { resume: true }, deps));
@@ -1338,7 +1339,7 @@ test("a redrive of a non-red-base park relabels only the freshly merged members,
   cfg.log.log("green", { taskId: "102", branch: "agent/102", commits: ["b"] }); // the answer landed
 
   const regates: (boolean | undefined)[] = [];
-  const deps = regateDeps(cfg, { merged: ["102"], alreadyMerged: ["101"], conflicts: [] }, regates);
+  const deps = regateDeps(cfg, { merged: ["102"], alreadyMerged: ["101"], conflicts: [], mergeFailed: [] }, regates);
   await silenceConsole(() => campaign(cfg, [], host, undefined, { resume: true }, deps));
 
   assert.deepEqual(regates, [false], "a question park is not re-gated");
@@ -1364,7 +1365,7 @@ test("a redrive after a crash between a wave's merges and its base gate re-gates
   seedCrashBeforeBaseGate(cfg);
 
   const regates: (boolean | undefined)[] = [];
-  const deps = regateDeps(cfg, { merged: [], alreadyMerged: ["101"], conflicts: [] }, regates);
+  const deps = regateDeps(cfg, { merged: [], alreadyMerged: ["101"], conflicts: [], mergeFailed: [] }, regates);
   const lines = await captureLines(() => campaign(cfg, [], host, undefined, { resume: true }, deps));
 
   assert.deepEqual(regates, [true], "the ungated merge forces the merged-base gate");
@@ -1380,7 +1381,7 @@ test("a redrive of a question park prints no re-gate line (design §7)", async (
   cfg.log.log("green", { taskId: "102", branch: "agent/102", commits: ["b"] });
 
   const regates: (boolean | undefined)[] = [];
-  const deps = regateDeps(cfg, { merged: ["102"], alreadyMerged: ["101"], conflicts: [] }, regates);
+  const deps = regateDeps(cfg, { merged: ["102"], alreadyMerged: ["101"], conflicts: [], mergeFailed: [] }, regates);
   const lines = await captureLines(() => campaign(cfg, [], host, undefined, { resume: true }, deps));
 
   assert.deepEqual(regates, [false]);
@@ -1395,7 +1396,7 @@ test("a redrive of a legacy wave park — a campaign-parked with no reason — r
   cfg.log.log("green", { taskId: "102", branch: "agent/102", commits: ["b"] });
 
   const regates: (boolean | undefined)[] = [];
-  const deps = regateDeps(cfg, { merged: ["102"], alreadyMerged: ["101"], conflicts: [] }, regates);
+  const deps = regateDeps(cfg, { merged: ["102"], alreadyMerged: ["101"], conflicts: [], mergeFailed: [] }, regates);
   const ok = await silenceConsole(() => campaign(cfg, [], host, undefined, { resume: true }, deps));
 
   assert.equal(ok, "done");
@@ -1564,7 +1565,7 @@ const resumeCapturingDeps = (
   },
   integrate: async (_cfg, greens, _deps, _index, opts) => {
     regates.push(opts?.regate);
-    return { merged: greens, conflicts: [] };
+    return { merged: greens, alreadyMerged: [], conflicts: [], mergeFailed: [] };
   },
   collectChangelog: () => ({ collected: [], committed: false }),
   currentBranch: () => cfg.baseBranch,
@@ -2076,6 +2077,8 @@ test("grace window: a conflict (quarantine) never triggers the wait, even with p
     // 102 collides on the first pass and again on its retry's pass, so it parks `conflict` (design §6).
     integrate: async (_cfg, greens) => ({
       merged: greens.filter((g) => g !== "102"),
+      alreadyMerged: [],
+      mergeFailed: [],
       conflicts: greens.includes("102") ? [{ taskId: "102", paths: ["f.txt"], base: "abc1234", detail: "CONFLICT" }] : [],
     }),
     grace: async () => {
@@ -2141,7 +2144,9 @@ test("Gate 2 unchanged: an all-green wave whose combined base gates red still wa
     }),
     integrate: async (_cfg, greens) => ({
       merged: greens,
+      alreadyMerged: [],
       conflicts: [],
+      mergeFailed: [],
       parked: { reason: "red-base", detail: "GATE FAILED" },
     }),
   };
@@ -2230,7 +2235,9 @@ test("a quarantine that strands later-wave dependents wave-parks the campaign �
     // 640 collides on the first pass and again on its retry's pass, so it parks `conflict` (design §6).
     integrate: async (_cfg, _greens) => ({
       merged: [],
+      alreadyMerged: [],
       conflicts: [{ taskId: "640", paths: ["f.txt"], base: "abc1234", detail: "CONFLICT" }],
+      mergeFailed: [],
     }),
   };
 
@@ -2506,7 +2513,7 @@ test("a graceful stop (SIGINT) lets the wave in flight drain and integrate, then
     ...gitFreeDeps(cfg, childRun),
     integrate: async (_cfg, greens) => {
       integrated.push(greens);
-      return { merged: greens, conflicts: [] };
+      return { merged: greens, alreadyMerged: [], conflicts: [], mergeFailed: [] };
     },
   });
 
@@ -2620,7 +2627,7 @@ for (const [label, signals] of [
         ...gitFreeDeps(cfg, kids.spawnRun),
         integrate: async (_cfg, greens) => {
           integrated.push(greens);
-          return { merged: greens, conflicts: [] };
+          return { merged: greens, alreadyMerged: [], conflicts: [], mergeFailed: [] };
         },
       },
       () => setImmediate(kids.releaseAll),
@@ -2919,7 +2926,7 @@ test("a --now stop while an answered member re-runs after the grace window signa
       ...gitFreeDeps(cfg, spawnRun),
       integrate: async (_cfg, greens) => {
         integrated.push(greens);
-        return { merged: greens, conflicts: [] };
+        return { merged: greens, alreadyMerged: [], conflicts: [], mergeFailed: [] };
       },
       grace: async (c, ids) => {
         for (const id of ids) answerParked(c, id, "use approach A");
@@ -3058,7 +3065,8 @@ const strandingConflictDeps = (cfg: ResolvedConfig, second: Partial<IntegrateRes
     integrate: async (_cfg, greens) => {
       const conflicts = [{ taskId: "640", paths: ["f.txt"], base: "abc1234", detail: "CONFLICT" }];
       pass++;
-      return pass === 1 ? { merged: greens.filter((g) => g !== "640"), conflicts } : { merged: [], conflicts, ...second };
+      const none = { alreadyMerged: [], mergeFailed: [] };
+      return pass === 1 ? { merged: greens.filter((g) => g !== "640"), conflicts, ...none } : { merged: [], conflicts, ...none, ...second };
     },
   };
 };

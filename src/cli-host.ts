@@ -45,10 +45,26 @@ import {
   readExistingWrapper,
   resolvedWrapper,
 } from "./path-install.ts";
+import { runStatusLine } from "./statusline.ts";
+import {
+  computeInstall,
+  computeUninstall,
+  DEFAULT_RUN_COMMAND,
+  describeInstall,
+  describeUninstall,
+  localStatusLineShadows,
+  readInheritedStatusLine,
+  readSettings,
+  SETTINGS_REL,
+  writeSettings,
+} from "./statusline-install.ts";
 
 /** The `Command` kinds `dispatchHost` owns; every other kind is a project command for `dispatch`. */
 export type HostCommand =
-  | Extract<Command, { kind: "changelog" | "registry" | "host" | "tidy" | "gateway" | "status" | "init" | "migrate" | "install" | "help" }>
+  | Extract<
+      Command,
+      { kind: "changelog" | "registry" | "host" | "tidy" | "gateway" | "status" | "init" | "migrate" | "install" | "statusline" | "help" }
+    >
   | { kind: "usage"; missing: true };
 
 /** Does `cmd` run before the config load, through `dispatchHost`? */
@@ -63,6 +79,7 @@ export function isHostCommand(cmd: Command): cmd is HostCommand {
     case "init":
     case "migrate":
     case "install":
+    case "statusline":
     case "help":
       return true;
     case "usage":
@@ -134,6 +151,12 @@ export interface HostDeps {
   gh: typeof gh;
   runTgConnect: typeof runTgConnect;
   tgSend: typeof tgSend;
+  /** The status bar renderer, with the pre-mode `--config` path already bound in. */
+  runStatusLine: (opts: { baseCommand?: string }) => Promise<void>;
+  readSettings: typeof readSettings;
+  writeSettings: typeof writeSettings;
+  readInheritedStatusLine: typeof readInheritedStatusLine;
+  localStatusLineShadows: typeof localStatusLineShadows;
 }
 
 /**
@@ -151,8 +174,11 @@ export async function ask(question: string): Promise<string> {
   }
 }
 
-/** The real effects `src/cli.mts` runs a host command with. */
-export function defaultHostDeps(): HostDeps {
+/**
+ * The real effects `src/cli.mts` runs a host command with. `cfgPath` is the pre-mode
+ * `--config <path>` (`parseArgs` never sees it), bound into the status line renderer.
+ */
+export function defaultHostDeps(cfgPath?: string): HostDeps {
   return {
     log: (m) => console.log(m),
     error: (m) => console.error(m),
@@ -208,6 +234,11 @@ export function defaultHostDeps(): HostDeps {
     gh,
     runTgConnect,
     tgSend,
+    runStatusLine: (opts) => runStatusLine(cfgPath, opts),
+    readSettings,
+    writeSettings,
+    readInheritedStatusLine,
+    localStatusLineShadows,
   };
 }
 
@@ -232,6 +263,8 @@ export async function dispatchHost(cmd: HostCommand, deps: HostDeps): Promise<vo
       return migrate(cmd, deps);
     case "install":
       return install(cmd, deps);
+    case "statusline":
+      return statusline(cmd, deps);
     case "help":
       // Help is not a refusal (ADR: CLI exit codes): usage on stdout, no exit code set.
       deps.log(renderUsage());
@@ -587,4 +620,49 @@ function install(cmd: Extract<Command, { kind: "install" }>, deps: HostDeps): vo
   if (plan.refusal) throw new Refusal(plan.refusal);
   if (!dryRun) deps.applyPathInstall(plan);
   deps.log(describePathInstall(plan, { dryRun }));
+}
+
+/**
+ * `statusline` is what the Claude Code status bar runs on every refresh, in any
+ * directory, and it blanks the line on a non-zero exit — so it stays lenient (no config
+ * is fine; it loads none) and always exits 0 once it has rendered.
+ */
+async function statusline(cmd: Extract<Command, { kind: "statusline" }>, deps: HostDeps): Promise<void> {
+  // `statusline install|uninstall` edits the project's committed .claude/settings.json,
+  // wrapping (never replacing) any status line already configured there. Pure planner
+  // + edge IO, like init/migrate; a project need not be a Vetinari project yet to wire
+  // the bar.
+  if (cmd.sub !== "render") {
+    const dir = deps.cwd();
+    const settings = deps.readSettings(dir);
+    // The line the project inherits from ~/.claude/settings.json — wrapped as line 1
+    // when the project has none of its own, so installing does not shadow (and blank
+    // the colours of) the user's configured status line.
+    const inheritedBase = deps.readInheritedStatusLine();
+    // A statusLine in the higher-precedence .claude/settings.local.json owns the
+    // rendered block, so writing here would be inert — the planner turns that into
+    // a warning-and-skip rather than a shadowed write (see docs/operations.md).
+    const shadowedByLocal = deps.localStatusLineShadows(dir);
+    if (cmd.sub === "install") {
+      const plan = computeInstall(settings, { runCommand: cmd.runCommand || DEFAULT_RUN_COMMAND, inheritedBase, shadowedByLocal });
+      deps.log(describeInstall(plan, SETTINGS_REL));
+      if (cmd.dryRun) deps.log("\n(dry run — nothing was written)");
+      else if (!plan.alreadyInstalled && !plan.shadowedByLocal) deps.writeSettings(dir, plan.settings);
+    } else {
+      const plan = computeUninstall(settings, { inheritedBase, shadowedByLocal });
+      deps.log(describeUninstall(plan, SETTINGS_REL));
+      if (cmd.dryRun) deps.log("\n(dry run — nothing was written)");
+      else if (plan.wasInstalled) deps.writeSettings(dir, plan.settings);
+    }
+    deps.setExitCode(0);
+    return;
+  }
+
+  // The status bar renderer.
+  // An optional `--base-b64` carries the wrapped base command (a status line that was
+  // already configured when we installed), which install encodes into the command
+  // string; we run it for line 1.
+  const baseCommand = cmd.baseB64 ? Buffer.from(cmd.baseB64, "base64").toString("utf8") : undefined;
+  await deps.runStatusLine({ baseCommand });
+  deps.setExitCode(0);
 }

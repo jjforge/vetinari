@@ -10,10 +10,9 @@
  * over an injected `IO`).
  *
  * `parseArgs` also parses the host commands that must run BEFORE the strict config
- * load (changelog, registry, host, help and a bare `vetinari`); `dispatchHost`
- * (`cli-host.ts`) runs those, and `dispatch` owns only the post-config `switch`. The
- * other host-level modes (init, migrate, install, gateway, status, tidy, statusline)
- * still run inline in `cli.mts`.
+ * load (changelog, registry, host, tidy, gateway, status, init, migrate, install,
+ * statusline, help and a bare `vetinari`); `dispatchHost` (`cli-host.ts`) runs those,
+ * and `dispatch` owns only the post-config `switch`.
  */
 import { resolve } from "node:path";
 import type { ResolvedConfig } from "./config.ts";
@@ -151,6 +150,10 @@ export type Command =
   // `args` keeps install's raw argv tail: the handler parses it (`parsePathInstallArgs`
   // needs the injected home directory) and refuses a bad `--dir`.
   | { kind: "install"; args: string[] }
+  // `statusline`'s subcommand is its first token only (`statusline foo install` renders);
+  // `baseB64`/`runCommand` stay raw, the handler decoding one and defaulting the other.
+  | { kind: "statusline"; sub: "render"; baseB64?: string }
+  | { kind: "statusline"; sub: "install" | "uninstall"; runCommand?: string; dryRun: boolean }
   | { kind: "help" }
   // `missing` marks a bare `vetinari` (no mode), which `dispatchHost` refuses before the
   // config load; an unknown mode carries no marker and reaches `dispatch` after it.
@@ -217,6 +220,10 @@ export function parseArgs(argv: string[]): Command {
       return { kind: "migrate", dryRun: rest.includes("--dry-run") };
     case "install":
       return { kind: "install", args: rest };
+    case "statusline":
+      return rest[0] === "install" || rest[0] === "uninstall"
+        ? { kind: "statusline", sub: rest[0], runCommand: rawHostFlag(rest, "--run-command"), dryRun: rest.includes("--dry-run") }
+        : { kind: "statusline", sub: "render", baseB64: rawHostFlag(rest, "--base-b64") };
     case "build":
       return { kind: "build", baseline: !rest.includes("--no-baseline") };
     case "baseline":

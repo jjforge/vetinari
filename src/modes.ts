@@ -60,6 +60,7 @@ import {
 } from "./report.ts";
 import { acquireSlot, deregisterProject, registerProject, releaseSlot, type HostCeiling } from "./lease.ts";
 import { announceWaveEnd, decideWaveEnd, describeConflictImpacts, type WaveEnd } from "./wave-end.ts";
+import { createCampaignStop, type CampaignStop, type StopSignal } from "./campaign-stop.ts";
 
 export { waveParkReason } from "./wave-end.ts";
 
@@ -195,9 +196,7 @@ const signalTrackedRuns = (signal: NodeJS.Signals): void => {
   for (const child of liveRuns) child.kill(signal);
 };
 
-/** The signals a campaign takes as a stop request (#403): SIGINT (Ctrl-C, `vetinari stop`), SIGTERM
- * (`vetinari stop --now`) and SIGHUP (the terminal closed). */
-export type StopSignal = "SIGINT" | "SIGTERM" | "SIGHUP";
+export type { StopSignal };
 
 /** The production `onStop`: listen on `process` for every stop signal; the return removes them. */
 const onProcessStop = (cb: (signal: StopSignal) => void): (() => void) => {
@@ -861,8 +860,6 @@ export async function campaign(
   // `queue` call so the per-issue outcomes report the same way.
   const reporter = envReporter();
   const s: CampaignRunState = {
-    stop: undefined,
-    draining: false,
     index: 0,
     outcomes: {},
     pendingRedriveFromWave: undefined,
@@ -871,29 +868,16 @@ export async function campaign(
     campaignName: undefined,
   };
 
-  // The stop handler (#403), installed for the campaign's whole life and removed on every exit. A
-  // first SIGINT asks for a graceful stop: the wave in flight drains and resolves as normal, then the
-  // campaign parks `stopped` before the next `wave-start`. A SIGINT while one is pending, a SIGTERM,
-  // or a SIGHUP (the terminal closed) asks for `--now`: if a wave is draining its runs are signalled
-  // (each parks itself `stopped`) and the wave skips integration; outside a drain it can only wait for
-  // what is running to finish, so it stops like a graceful one.
-  const signalRuns = deps.signalRuns ?? signalTrackedRuns;
-  const halted = () => s.stop?.mode === "now";
-  const onStopRequest = (signal: StopSignal) => {
-    if (s.stop?.mode === "now") return;
-    const now = signal !== "SIGINT" || s.stop !== undefined;
-    if (!s.stop) cfg.log.log("stop-requested", { index: s.index });
-    if (now && s.draining) {
-      s.stop = { mode: "now", signal };
-      reporter.line(`stopping now — signalling the runs in wave ${s.index + 1}; their work is kept`);
-      signalRuns("SIGTERM");
-    } else if (!s.stop) {
-      s.stop = { mode: "graceful", signal };
-      reporter.line(`stopping after wave ${s.index + 1} — \`vetinari stop --now\` to stop immediately`);
-    }
-  };
-  const unsubscribeStop = (deps.onStop ?? onProcessStop)(onStopRequest);
-  const c: CampaignRunContext = { cfg, host, opts, deps, reporter, halted, s };
+  // The stop handler (#403), installed for the campaign's whole life and removed on every exit. Its
+  // rules — graceful, `--now`, and which runs a `--now` signals — live in `campaign-stop.ts`.
+  const stop = createCampaignStop({
+    index: () => s.index,
+    log: cfg.log,
+    reporter,
+    signalRuns: deps.signalRuns ?? signalTrackedRuns,
+  });
+  const unsubscribeStop = (deps.onStop ?? onProcessStop)((signal) => stop.request(signal));
+  const c: CampaignRunContext = { cfg, host, opts, deps, reporter, stop, s };
   try {
     // Surface an un-notifiable project once, at the start of the whole campaign — the
     // per-wave `queue` calls below pass `titles` and so stay silent (no per-wave repeat).
@@ -927,12 +911,11 @@ export async function campaign(
 }
 
 /**
- * The mutable state `campaign()`'s steps share. `stop`, `draining` and `index` are also read
- * asynchronously — by the stop handler and `halted()` — so they live here rather than in locals.
+ * The mutable state `campaign()`'s steps share. `index` is also read asynchronously — by the stop
+ * handler, when a request arrives — so it lives here rather than in a local. The stop state itself
+ * lives in the run's `CampaignStop`.
  */
 interface CampaignRunState {
-  stop: { mode: "graceful" | "now"; signal: StopSignal } | undefined;
-  draining: boolean;
   /** The wave the loop is on. */
   index: number;
   /** The wave in flight's per-member outcomes, keyed exactly as `queue` reports them. */
@@ -959,8 +942,8 @@ interface CampaignRunContext {
   opts: CampaignOpts;
   deps: CampaignDeps;
   reporter: Reporter;
-  /** Has a `--now` stop landed? */
-  halted: () => boolean;
+  /** The run's stop state: the drain scope, and whether a stop is requested or landing now. */
+  stop: CampaignStop;
   s: CampaignRunState;
 }
 
@@ -1062,15 +1045,16 @@ async function startCampaign(c: CampaignRunContext, waves: string[][], name: str
  * ends the campaign, `undefined` when it closed and the next wave may start.
  */
 async function runCampaignWave(c: CampaignRunContext, reduced: ReducedCampaign): Promise<CampaignOutcome | undefined> {
-  const { cfg, deps, reporter, s } = c;
+  const { cfg, deps, reporter, stop, s } = c;
   const index = s.index;
   const tasks = reduced.waves[index];
   const total = reduced.waves.length;
   // A stop requested outside a drain, or a graceful one, parks here — before the next `wave-start`
   // — once whatever was running has finished (#403). The last wave's close already broke out above
   // to `campaign-done`. Merged is empty: this wave never started, and the earlier ones closed.
-  if (s.stop) {
-    const operatorStop = { signal: s.stop.signal, beforeWave: true };
+  const stopSignal = stop.stopSignal();
+  if (stopSignal) {
+    const operatorStop = { signal: stopSignal, beforeWave: true };
     const end = decideWaveEnd({
       index,
       tasks: [],
@@ -1103,14 +1087,14 @@ async function runCampaignWave(c: CampaignRunContext, reduced: ReducedCampaign):
 
   // A `--now` stop landed during this wave's drain or its re-admit: its runs were signalled and
   // have exited. The wave skips integration, the changelog fold and the labels (#403).
-  const stoppedBeforeIntegration = c.halted();
+  const stoppedBeforeIntegration = stop.stoppingNow();
 
   const integration = await integrateCampaignWave(c, tasks, total, regate, regateUngated, stoppedBeforeIntegration);
   const { merged, alreadyMerged } = integration;
 
   // A `--now` stop landed before integration, or during a merge-conflict retry: the wave parks
   // `stopped` below once failure has had its say.
-  const stoppedNow = c.halted();
+  const stoppedNow = stop.stoppingNow();
 
   // The reconciled resume wave has now integrated its banked greens — log the `redrive`
   // stop-to-continue event with what it landed (freshly merged) vs skipped (already on the
@@ -1153,7 +1137,7 @@ async function drainCampaignWave(
   reduced: ReducedCampaign,
   tasks: string[],
 ): Promise<{ regate: boolean; regateUngated: boolean }> {
-  const { cfg, host, opts, deps, reporter, halted, s } = c;
+  const { cfg, host, opts, deps, reporter, stop, s } = c;
   // A wave whose stop was `red-base` must be re-gated on re-entry even though nothing new
   // merges (design §7): the fix-forward that resolves it lands on the base, not on any member
   // branch, so `redBase` being set for this reconciled wave is the signal to force the gate.
@@ -1201,14 +1185,12 @@ async function drainCampaignWave(
       reduced.pendingGreen,
       resumeSessionFor,
     );
-    s.draining = true;
-    const ran = toRun.length ? await queue(cfg, toRun, host, s.titles, deps.spawnRun, reporter, resume, halted) : {};
-    s.draining = false;
+    const ran = toRun.length
+      ? await stop.drain(() => queue(cfg, toRun, host, s.titles, deps.spawnRun, reporter, resume, stop.stoppingNow))
+      : {};
     s.outcomes = { ...ran, ...pre };
   } else {
-    s.draining = true;
-    s.outcomes = await queue(cfg, tasks, host, s.titles, deps.spawnRun, reporter, {}, halted);
-    s.draining = false;
+    s.outcomes = await stop.drain(() => queue(cfg, tasks, host, s.titles, deps.spawnRun, reporter, {}, stop.stoppingNow));
   }
   return { regate, regateUngated };
 }
@@ -1222,7 +1204,7 @@ async function drainCampaignWave(
  * merge-conflict retry that parks a question gets the same window (design §6).
  */
 async function holdCampaignForAnswers(c: CampaignRunContext, members: string[]): Promise<void> {
-  const { cfg, host, deps, reporter, halted, s } = c;
+  const { cfg, host, deps, reporter, stop, s } = c;
   const graceSeconds = cfg.parkGraceSeconds ?? 0;
   // An `outdated-agent` member (#444) has nothing to answer, so it is never waited on.
   const outdatedAgentIds = new Set(
@@ -1233,16 +1215,15 @@ async function holdCampaignForAnswers(c: CampaignRunContext, members: string[]):
   const parkedNow = members.filter((t) => s.outcomes[t] === "parked" && !outdatedAgentIds.has(normalize(t)));
   // A pending stop skips the wait (#403), and one requested during it ends it (#461): the
   // campaign is going to park anyway.
-  if (!parkedNow.length || graceSeconds <= 0 || s.stop) return;
+  if (!parkedNow.length || graceSeconds <= 0 || stop.stopRequested()) return;
   cfg.log.log("grace-wait", { seconds: graceSeconds, tasks: parkedNow });
-  await deps.grace(cfg, parkedNow, graceSeconds, () => s.stop !== undefined);
+  await deps.grace(cfg, parkedNow, graceSeconds, stop.stopRequested);
   const revived = parkedNow.filter((t) => isAnswered(cfg, t));
   // A stop requested during the wait re-admits nothing: the campaign parks with the member held.
   // The re-admit is a drain like any other, so a `--now` during it signals the re-run (#461).
-  if (revived.length && !s.stop) {
-    s.draining = true;
-    s.outcomes = { ...s.outcomes, ...(await queue(cfg, revived, host, s.titles, deps.spawnRun, reporter, {}, halted)) };
-    s.draining = false;
+  if (revived.length && !stop.stopRequested()) {
+    const ran = await stop.drain(() => queue(cfg, revived, host, s.titles, deps.spawnRun, reporter, {}, stop.stoppingNow));
+    s.outcomes = { ...s.outcomes, ...ran };
   }
 }
 
@@ -1284,7 +1265,7 @@ async function integrateCampaignWave(
   regateUngated: boolean,
   stoppedBeforeIntegration: boolean,
 ): Promise<CampaignWaveIntegration> {
-  const { cfg, deps, reporter, halted, s } = c;
+  const { cfg, deps, reporter, stop, s } = c;
   const greens = tasks.filter((t) => s.outcomes[t] === "green");
 
   if (regateUngated && !stoppedBeforeIntegration)
@@ -1313,11 +1294,11 @@ async function integrateCampaignWave(
   // A merge collision is retried once by the issue's own agent before it parks (design §6). Only
   // on a base the first pass left green — a red base outranks it and parks the wave below — and
   // never once a `--now` stop has landed.
-  if (first.conflicts.length && !parked && !halted()) fold(await retryCampaignConflicts(c, first.conflicts));
+  if (first.conflicts.length && !parked && !stop.stoppingNow()) fold(await retryCampaignConflicts(c, first.conflicts));
   // An answer that landed after the drain — past any grace window, during integration — gets one
   // last re-check before the wave can park on it, whatever `parkGraceSeconds` is (design §5 step 3).
   // Only on a green base, and never once any stop is pending.
-  if (!parked && !s.stop) fold(await readmitLateAnswers(c, tasks));
+  if (!parked && !stop.stopRequested()) fold(await readmitLateAnswers(c, tasks));
   // A merge that failed with no unmerged paths is a failed member (design §6): `integrateGreens`
   // logged its `failed`, and its wave resolves as for any failed member below.
   for (const t of mergeFailed) s.outcomes[t] = "error(merge failed)";
@@ -1331,7 +1312,7 @@ async function integrateCampaignWave(
  * second integration pass — returned here — where only a second collision parks `conflict`.
  */
 async function retryCampaignConflicts(c: CampaignRunContext, conflicts: MergeConflict[]): Promise<IntegrateResult | undefined> {
-  const { cfg, host, deps, reporter, halted, s } = c;
+  const { cfg, host, deps, reporter, stop, s } = c;
   const retry = conflicts.map((conflict) => conflict.taskId);
   const { resumable } = agentSelectionFor(cfg);
   const { sessions } = reduceCampaign(readEventLog(cfg));
@@ -1347,15 +1328,13 @@ async function retryCampaignConflicts(c: CampaignRunContext, conflicts: MergeCon
       ? perMergeCheckPrompt(conflict.gate, conflict.detail, conflict.base, cfg.baseBranch, conflict.paths)
       : mergeConflictPrompt(conflict.paths, conflict.base, cfg.baseBranch);
   }
-  s.draining = true;
-  s.outcomes = {
-    ...s.outcomes,
-    ...(await queue(cfg, retry, host, s.titles, deps.spawnRun, reporter, retrySessions, halted, retryPrompts)),
-  };
-  s.draining = false;
+  const ran = await stop.drain(() =>
+    queue(cfg, retry, host, s.titles, deps.spawnRun, reporter, retrySessions, stop.stoppingNow, retryPrompts),
+  );
+  s.outcomes = { ...s.outcomes, ...ran };
   await holdCampaignForAnswers(c, retry);
   const retriedGreens = retry.filter((t) => s.outcomes[t] === "green");
-  if (retriedGreens.length && !halted())
+  if (retriedGreens.length && !stop.stoppingNow())
     return deps.integrate(cfg, retriedGreens, undefined, s.index, { declaredKeysOf: declaredKeysFor(cfg) });
   return undefined;
 }
@@ -1367,7 +1346,7 @@ async function retryCampaignConflicts(c: CampaignRunContext, conflicts: MergeCon
  * answered after this check is left to `answer`'s own path, so nothing loops.
  */
 async function readmitLateAnswers(c: CampaignRunContext, tasks: string[]): Promise<IntegrateResult | undefined> {
-  const { cfg, host, deps, reporter, halted, s } = c;
+  const { cfg, host, deps, reporter, stop, s } = c;
   // An `outdated-agent` member (#444) has nothing to answer.
   const outdatedAgentIds = new Set(
     listParked(cfg)
@@ -1376,11 +1355,11 @@ async function readmitLateAnswers(c: CampaignRunContext, tasks: string[]): Promi
   );
   const answered = tasks.filter((t) => s.outcomes[t] === "parked" && !outdatedAgentIds.has(normalize(t)) && isAnswered(cfg, t));
   if (!answered.length) return undefined;
-  s.draining = true;
-  s.outcomes = { ...s.outcomes, ...(await queue(cfg, answered, host, s.titles, deps.spawnRun, reporter, {}, halted)) };
-  s.draining = false;
+  const ran = await stop.drain(() => queue(cfg, answered, host, s.titles, deps.spawnRun, reporter, {}, stop.stoppingNow));
+  s.outcomes = { ...s.outcomes, ...ran };
   const greens = answered.filter((t) => s.outcomes[t] === "green");
-  if (greens.length && !halted()) return deps.integrate(cfg, greens, undefined, s.index, { declaredKeysOf: declaredKeysFor(cfg) });
+  if (greens.length && !stop.stoppingNow())
+    return deps.integrate(cfg, greens, undefined, s.index, { declaredKeysOf: declaredKeysFor(cfg) });
   return undefined;
 }
 
@@ -1404,7 +1383,7 @@ async function resolveCampaignWave(
   integration: CampaignWaveIntegration,
   stoppedNow: boolean,
 ): Promise<CampaignOutcome | undefined> {
-  const { cfg, s } = c;
+  const { cfg, stop, s } = c;
   const { index } = s;
   const { conflictParked } = integration;
   // The effects (the stranded check, `--auto-prune`) and the parked-record read run only for a wave
@@ -1417,7 +1396,7 @@ async function resolveCampaignWave(
     outcomes: s.outcomes,
     integration,
     records: heldOnMembers ? listParked(cfg) : [],
-    operatorStop: stoppedNow ? { signal: s.stop!.signal } : undefined,
+    operatorStop: stoppedNow ? { signal: stop.stopSignal()! } : undefined,
     stranded: held ? await strandConflictDependents(c, total, conflictParked) : [],
   });
   return announceCampaignWaveEnd(c, end, total);

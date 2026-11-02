@@ -1,8 +1,8 @@
 #!/usr/bin/env -S npx tsx
 import { createInterface } from "node:readline/promises";
-import { existsSync, mkdirSync, readFileSync, watch } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { resolve } from "node:path";
 import {
   loadConfig,
   missingCredentials,
@@ -15,9 +15,10 @@ import {
   type ResolvedConfig,
 } from "./config.ts";
 import { dispatch, parseArgs, type AgentOverride } from "./cli-dispatch.ts";
+import { defaultHostDeps, dispatchHost, isHostCommand } from "./cli-host.ts";
 import { decodeChildStart, isCampaignChildRun, readAgentOverride, stampAgentOverride } from "./child-run.ts";
-import { applyCollect, describeFragmentNearMisses, formatMilestoneDate, FRAGMENT_DIR } from "./changelog.ts";
-import { hostLogger, hostLogTarget, readHostLog, readHostLogLines, renderHostEvent } from "./log.ts";
+import { describeFragmentNearMisses, FRAGMENT_DIR } from "./changelog.ts";
+import { hostLogger } from "./log.ts";
 import { runLoop } from "./loop.ts";
 import { readMountParentOwners } from "./sandbox.ts";
 import { baseline, build, campaign, readImageFreshness, requireTelegram, tgTest } from "./modes.ts";
@@ -40,7 +41,6 @@ import { runPrune } from "./prune.ts";
 import { expandSelection, makeAskUnderspecified, runCampaignPlan, runFilesetCheck } from "./plan.ts";
 import { runGraft } from "./graft.ts";
 import { runReplan } from "./replan.ts";
-import { renderUsage } from "./help.ts";
 import { Refusal, handleCliError, nativeWindowsRefusal } from "./refusal.ts";
 import {
   applyLayoutMigration,
@@ -90,8 +90,6 @@ import {
   writeSettings,
 } from "./statusline-install.ts";
 
-const USAGE = renderUsage();
-
 // One error handler for the whole CLI process — registered before any command work
 // (including the pre-dispatch project-root/config resolution and the host-level modes)
 // so a `Refusal` thrown anywhere reaches the operator as its message alone on stderr,
@@ -132,21 +130,8 @@ async function ask(question: string): Promise<string> {
 const argv = process.argv.slice(2);
 const hasCfg = argv[0] === "--config";
 const cfgPath = hasCfg ? argv[1] : undefined;
-const [mode, ...rest] = hasCfg ? argv.slice(2) : argv;
-
-// Help is not a refusal (ADR: CLI exit codes): `--help`/`-h`/`help` print usage on
-// stdout and exit 0. Handled here, before config load, so help works outside a project.
-if (mode === "--help" || mode === "-h" || mode === "help") {
-  console.log(USAGE);
-  process.exit(0);
-}
-
-// A bare `vetinari` (no mode) is a usage refusal: usage on stderr, exit 4, still before
-// config load so it keeps working outside a project.
-if (!mode) {
-  console.error(USAGE);
-  process.exit(4);
-}
+const modeArgv = hasCfg ? argv.slice(2) : argv;
+const [mode, ...rest] = modeArgv;
 
 // The Claude Code status bar runs this on every refresh, in any directory, and
 // blanks the line on a non-zero exit — so it must stay lenient (no config here
@@ -252,35 +237,6 @@ if (mode === "init") {
   process.exit(0);
 }
 
-// changelog collect folds this repo's changelog.d/ fragments into CHANGELOG.md.
-// It operates on cwd's files (like init/migrate) and needs no project config, so it
-// runs BEFORE the strict config load — the orchestrator calls the same edge
-// (applyCollect) directly per wave; this is the human-facing entry point.
-if (mode === "changelog") {
-  if (rest[0] !== "collect") {
-    console.error('changelog needs a subcommand: `vetinari changelog collect [--title "…"]`');
-    process.exit(4);
-  }
-  const titleIdx = rest.indexOf("--title");
-  const title = titleIdx >= 0 && rest[titleIdx + 1] ? rest[titleIdx + 1] : "Collected changes";
-  const dir = process.cwd();
-  const { collected, skipped, nearMisses } = applyCollect({
-    fragmentsDir: join(dir, FRAGMENT_DIR),
-    changelogPath: join(dir, "CHANGELOG.md"),
-    today: formatMilestoneDate(new Date()),
-    title,
-  });
-  console.log(
-    skipped === "no-changelog"
-      ? `no CHANGELOG.md here — leaving ${FRAGMENT_DIR}/ fragments in place.`
-      : collected.length
-        ? `collected ${collected.length} fragment(s) into CHANGELOG.md: ${collected.join(", ")}`
-        : `nothing to collect — ${FRAGMENT_DIR}/ has no fragments.`,
-  );
-  if (nearMisses.length) console.log(describeFragmentNearMisses(nearMisses));
-  process.exit(0);
-}
-
 // migrate operates purely on the filesystem layout of cwd — it must run BEFORE
 // the strict config load, since a not-yet-migrated project's config lives in a
 // deprecated location (or is what we are about to move into place).
@@ -369,81 +325,6 @@ if (mode === "gateway") {
   process.exit(0);
 }
 
-// `host log` is the reader surface for the persistent host log (`host.jsonl`) — the
-// host/gateway diagnostics `hostLogger` writes were write-only until now (#169). Like
-// gateway/status it is host-level, not per-project, and reads the file directly off
-// disk, so it must run BEFORE the strict cwd config load and needs no running daemon —
-// the whole point is to reach for it when a host daemon is the thing that's broken.
-if (mode === "host") {
-  if (rest[0] !== "log") {
-    console.error("host needs a subcommand: `vetinari host log [-n <count>] [--tail] [--json]`");
-    process.exit(4);
-  }
-  const opts = rest.slice(1);
-  const asJson = opts.includes("--json");
-  const follow = opts.includes("--tail") || opts.includes("-f");
-  const nIdx = opts.indexOf("-n");
-  const limit = nIdx >= 0 ? Number(opts[nIdx + 1]) : 50;
-  if (!Number.isInteger(limit) || limit < 0) throw new Refusal("host log -n needs a non-negative integer count");
-
-  // Render a batch of raw JSONL lines to stdout: `--json` passes them through
-  // untouched (byte-faithful for jq/grep); otherwise each parses to a row and
-  // renders as one human line, a junk line skipped the way `readEventLog` skips it.
-  const emitLines = (lines: string[]): void => {
-    for (const line of lines) {
-      if (asJson) {
-        console.log(line);
-        continue;
-      }
-      let row: unknown;
-      try {
-        row = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (!row || typeof (row as { event?: unknown }).event !== "string") continue;
-      console.log(renderHostEvent(row as { ts: string; event: string }));
-    }
-  };
-
-  if (!follow) {
-    // A one-shot dump: newest-first for the human render (the most recent event
-    // leads, matching the spec and the dashboard feeds); `--json` stays in on-disk
-    // (chronological) order, untouched. A missing/empty host log reads clean.
-    if (asJson) {
-      emitLines(readHostLogLines(limit));
-    } else {
-      const rows = readHostLog(limit);
-      if (!rows.length) console.log("no host log yet");
-      else for (const row of rows) console.log(renderHostEvent(row));
-    }
-    process.exit(0);
-  }
-
-  // `--tail` follows live like `tail -f`: print the recent window in chronological
-  // order, then append each newly-written event as it lands. Tracking the count of
-  // raw lines already emitted keeps append detection independent of parse skips; a
-  // shorter file (a rotation across a restart, #157) rebaselines rather than
-  // re-emitting. Watch the logs *directory* (created if absent) so a not-yet-written
-  // host.jsonl still arms the watcher — the same pattern the dashboard SSE uses.
-  const target = hostLogTarget();
-  const logsDir = dirname(target);
-  const backlog = readHostLogLines();
-  let seen = backlog.length;
-  emitLines(limit >= backlog.length ? backlog : backlog.slice(-limit));
-  mkdirSync(logsDir, { recursive: true });
-  watch(logsDir, () => {
-    const lines = readHostLogLines();
-    if (lines.length < seen) seen = 0; // rotated/truncated — rebaseline
-    if (lines.length <= seen) return;
-    const fresh = lines.slice(seen);
-    seen = lines.length;
-    emitLines(fresh);
-  });
-  // Follow forever; the process stays up until the operator interrupts it.
-  await new Promise<never>(() => {});
-}
-
 // status is one dashboard over the host registry, not a per-project mode (ADR
 // 0006): auto-register always populates the registry, so `serveAllStatus` fronts
 // every registered project — a single, no-gateway project is just a one-entry
@@ -461,26 +342,6 @@ if (mode === "status") {
   // to serve, so park here instead of exiting (an exit would kill the server the
   // instant it bound). We never fall through to the strict cwd config load.
   await new Promise<never>(() => {});
-}
-
-// `registry remove <name>` deletes one project's pointer from the host registry —
-// the explicit counterpart to the auto-register every run performs. It acts on the
-// host registry (not this project's slots — that is lease's `deregisterProject`),
-// so like status/gateway it runs BEFORE the strict cwd config load (no project config
-// in cwd is required to prune a stale pointer).
-if (mode === "registry") {
-  if (rest[0] !== "remove" || !rest[1]) {
-    console.error("registry needs a subcommand: `vetinari registry remove <name>`");
-    process.exit(4);
-  }
-  const name = rest[1];
-  const removed = removePointer(gatewayConfigDir(), name);
-  console.log(
-    removed
-      ? `removed registry pointer for "${name}" — the dashboard will stop listing it.`
-      : `no registry pointer named "${name}" — nothing to remove.`,
-  );
-  process.exit(0);
 }
 
 // tidy reconciles drift a human-in-the-loop resolution leaks (ADR 0013). It reads
@@ -551,6 +412,17 @@ if (mode === "tidy") {
   }
   if (!apply) console.log("\n(dry run — nothing changed; pass --apply to act)");
   process.exit(0);
+}
+
+// The host commands routed through `parseArgs` (changelog, registry, host, help and a
+// bare `vetinari`) run here, still before the config load, so they work outside a project;
+// the process exits with the code the handler set once it resolves (`host log --tail`
+// never resolves — it follows until interrupted). An unknown mode is a project command:
+// it reaches `dispatch`'s usage refusal after the config load, as before.
+const cmd = parseArgs(modeArgv);
+if (isHostCommand(cmd)) {
+  await dispatchHost(cmd, defaultHostDeps());
+  process.exit();
 }
 
 // Every remaining mode is project-scoped (the host-level modes above already
@@ -652,8 +524,8 @@ function selectAgent(cfg: ResolvedConfig, override: AgentOverride): void {
 // answer/parked/stop/clear/tg-test) is parsed into a discriminated Command and routed through
 // injected deps (src/cli-dispatch.ts) — the pure seam that makes command routing testable
 // without spawning the process (#243). The host-level modes above run BEFORE the strict
-// config load and stay inline. Console/exit/spawn effects are wired in as deps here.
-await dispatch(parseArgs([mode, ...rest]), {
+// config load, through `dispatchHost` or still inline. Console/exit/spawn effects are wired in as deps here.
+await dispatch(cmd, {
   cfg,
   host: hostBudget,
   isTTY: Boolean(process.stdin.isTTY),

@@ -1,6 +1,6 @@
 /**
  * The single source of truth for the CLI's public mode list. `--help` (the
- * `USAGE` in `cli.mts`) is rendered from `MODES` by `renderUsage`, and
+ * usage `dispatchHost` prints, in `cli-host.ts`) is rendered from `MODES` by `renderUsage`, and
  * `docs/reference.md`'s "CLI modes" table is generated from the same list by
  * `npm run gen-reference` — with a doc test (`help.test.ts`) pinning the on-disk
  * table to `renderModesReference()`, so `--help` and the reference can no longer
@@ -240,8 +240,9 @@ function wrap(text: string, width: number): string[] {
 }
 
 /**
- * Render the `USAGE` text `cli.mts` prints for `--help` (and on an unknown mode)
- * from `MODES`: each mode's signature, then its blurb wrapped into the gutter. A
+ * Render the usage text `dispatchHost` prints for `--help` and a bare `vetinari` (and
+ * `dispatch` on an unknown mode) from `MODES`: each mode's signature, then its blurb
+ * wrapped into the gutter. A
  * signature that fits before the gutter shares its first blurb line; a longer one
  * takes its own line with the blurb starting underneath.
  */

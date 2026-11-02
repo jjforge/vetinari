@@ -649,15 +649,6 @@ export function autoPruneNotice(project: string, waveNumber: number, impacts: St
   });
 }
 
-/**
- * The container- and git-bound effects `campaign` orchestrates, injected so the
- * wave-loop itself — the per-wave `reduceCampaign(readEventLog(cfg))` re-derive
- * that is the ADR 0005 single-source-of-truth loop — is drivable end-to-end with
- * no Docker and no real merges (#151). The defaults are the production effects, so
- * the injected path never changes behaviour: `spawnRun` spawns a real child `run`,
- * `integrate` runs the real merge+gate, `collectChangelog` folds the real
- * fragments, and `currentBranch` reads the real checked-out branch.
- */
 /** How often {@link graceWaitForAnswer} re-checks the parked records while the window runs. */
 const GRACE_POLL_MS = 1000;
 
@@ -684,6 +675,15 @@ export const graceWaitForAnswer: GraceWaiter = (cfg, parkedIds, seconds, stoppin
     tick();
   });
 
+/**
+ * The container- and git-bound effects `campaign` orchestrates, injected so the
+ * wave-loop itself — the per-wave `reduceCampaign(readEventLog(cfg))` re-derive
+ * that is the ADR 0005 single-source-of-truth loop — is drivable end-to-end with
+ * no Docker and no real merges (#151). The defaults are the production effects, so
+ * the injected path never changes behaviour: `spawnRun` spawns a real child `run`,
+ * `integrate` runs the real merge+gate, `collectChangelog` folds the real
+ * fragments, and `currentBranch` reads the real checked-out branch.
+ */
 export interface CampaignDeps {
   spawnRun: RunSpawner;
   integrate: typeof integrateGreens;

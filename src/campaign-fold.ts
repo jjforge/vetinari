@@ -135,8 +135,10 @@ export interface ReducedCampaign {
   grafted: Set<string>;
   /** the issues a merge conflict held out of integration (ADR 0013), folded from the
    * `parked{conflict}` events and cleared once the issue re-merges. It drives
-   * the lifecycle: a held issue passed its own gate (`outcomes` holds `completed`) but
-   * `issueLifecycle` reads it as `parked` with reason `conflict` until it re-merges (ADR 0019). */
+   * the lifecycle: a held issue passed its own gate, but its green is still pending merge
+   * (`outcomes` holds `running`, with `pendingGreen` set — `completed` is reserved for work on
+   * the base), so `issueLifecycle` reads it as `parked` with reason `conflict` until it
+   * re-merges (ADR 0019). */
   conflictParked: Set<string>;
   /** the optional human name the campaign was launched with (`--name`), read off
    * the latest `campaign-start` event; undefined for an unnamed run. */

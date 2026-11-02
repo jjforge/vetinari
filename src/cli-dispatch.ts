@@ -649,6 +649,7 @@ export async function dispatch(cmd: ProjectCommand, deps: DispatchDeps): Promise
       const read = readCampaign(deps.readEventLog(cfg), recs, liveness);
       const hold = campaignHold(campaignHoldInputOf(read, liveness));
       if (hold?.state === "parked") deps.log(`campaign parked (${hold.reason}) at wave ${hold.wave} — ${hold.move}`);
+      if (hold?.state === "failed") deps.log(`campaign failed at wave ${hold.wave}`);
       for (const line of hold ? campaignHoldLines(hold) : []) deps.log(line);
       if (!hold && !recs.length) deps.log("nothing parked");
       for (const r of recs) {

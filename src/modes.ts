@@ -560,8 +560,12 @@ export async function queue(
               if (outcomes[next] === "parked" && freshCampaignRead(cfg).hasRecord(next)) parkedWithRecord.add(next);
               fill();
             })
-            // A throw in the bookkeeping itself fails the drain rather than going unhandled.
-            .catch(fail);
+            // A throw in the bookkeeping itself fails the drain rather than going unhandled, and
+            // clears the slot poll first so no later tick admits work into the rejected wave.
+            .catch((err: unknown) => {
+              stopPoll();
+              fail(err);
+            });
         }
         // Blocked by the ceiling or the fair share with work still queued: poll for
         // a slot another project frees (we have no event for that). Also poll while a

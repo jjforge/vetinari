@@ -45,6 +45,10 @@ Within a milestone each bold section label appears at most once.
 - [user] A stopped campaign no longer reads `idle` on the dashboard. One whose hold a prune removed, with waves left to run, holds its next wave `parked` with the new reason `cleared` (redrive to continue). One that died between waves, or after it started and before its first wave, with no stop recorded, holds its next wave `parked` `crash` (#704).
 - [user] A `failed` issue now says why: its failure cause, `run` (the run ended without a green) or `merge` (it went green but the green could not land, for a reason other than a conflict), then the `error:`/`fatal:` line from its failure. A merge failure no longer keeps its stale "pending merge onto the base" text. The activity feed and the landing card's last-event line read `#<id> failed: <that line>` and no longer claim every failed issue "could not be made green" (#704).
 - [api] `ParkReason` gains `cleared`; the issue lifecycle gains `cause?: "run" | "merge"` on a `failed` issue (#704).
+- [user] When a wave fails, the Telegram notice and the terminal stop line now name each failed issue's failure cause (`run` or `merge`), the notice shows the line worth reading from why it failed, and the recover line gives each issue its cause's move — a green whose merge failed on a dirty checkout now says to fix the checkout, then `vetinari redrive`, instead of a fix-forward-or-prune move that does not apply (#707).
+
+**Architecture:**
+- [internal] `campaignHold` (`src/park-reasons.ts`) is one pure answer to whether a campaign is stopped, why, and what next: the held wave and its 1-based number, `parked` with its reason by precedence (the wave's own, else the first parked member's), its holding issues, campaign move and stop detail, or `failed` with each failed issue's cause, detail line and move. No surface reads it yet; `vetinari parked`, `/status` and the project page move onto it in follow-ups (#706).
 
 ### Collected changes — November 1, 2026
 

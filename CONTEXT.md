@@ -80,9 +80,11 @@ _Avoid_: blocked, waiting, quarantined, wave-parked, interrupted (each is
 `parked` + a reason).
 
 **failed**:
-The red terminal — an [[issue]] the [[agent]] could not make green. Holds its
-[[wave]] like a park, but stops the run rather than pausing for an answer; the
-recovery is a [[redrive]]. Outranks [[parked]] on roll-up.
+The red terminal — an [[issue]] whose run ended without a green, or whose green
+could not land for a reason other than a [[conflict]]. Which of the two is its
+[[failure-cause]], and the cause selects the recovery. Holds its [[wave]] like a
+park, but stops the run rather than pausing for an answer. Outranks [[parked]] on
+roll-up.
 _Avoid_: errored, broken.
 
 **completed**:
@@ -114,12 +116,29 @@ and sheet in place of the word `running`; the other four states keep their word
 and carry none. A phase where nothing is executing (a wait) stills the dot.
 _Avoid_: step, stage, substate as the surface word.
 
+### Failure causes
+
+**Failure cause**:
+Why a [[failed]] issue failed, and which recovery it offers — metadata on the
+failure, not a status, as a [[park-reason]] is for a park. `run | merge`.
+
+**run** (failure cause):
+The run ended without a green: it errored, or its process exited non-zero. A plain
+[[redrive]] will not re-run it. Read the run log, then [[prune]] it or redrive with
+`--override` for a fresh run.
+_Avoid_: agent (the log cannot tell the agent's fault from the environment's).
+
+**merge** (failure cause):
+The issue went green, but its green could not land on the [[base]] for a reason
+other than a [[conflict]] — a dirty checkout, a held lock. The green is kept. Fix
+the checkout, then [[redrive]], which lands it.
+
 ### Park reasons
 
 **Park reason**:
 Why a [[parked]] issue or wave is held, and which recovery it offers — metadata on
 the park, not a status. One enum: `question | stalled | conflict | red-base |
-crash | stopped | outdated-agent`.
+crash | stopped | outdated-agent | cleared`.
 _Avoid_: quarantined, interrupted (those were reasons masquerading as statuses).
 
 **Answerable park**:
@@ -129,7 +148,7 @@ otherwise in a fresh run that carries the answer.
 
 **Redrive-only park**:
 A [[parked]] hold an answer cannot resolve: `conflict`, `red-base`, `crash`,
-`stopped` and `outdated-agent`. The human fixes the cause, then [[redrive]] (a
+`stopped`, `outdated-agent` and `cleared`. The human fixes the cause, then [[redrive]] (a
 standalone `stopped` or `outdated-agent` run continues with `vetinari run <id>`).
 _Avoid_: unanswerable.
 
@@ -152,7 +171,9 @@ Every [[issue]] passed alone but the merged [[base]] fails together — no singl
 culprit is knowable. Fix forward on the base, then [[redrive]].
 
 **crash**:
-The run died with no verdict. [[redrive]] to continue.
+The run died with no verdict — an [[issue]] mid-run, or a [[campaign]] that died
+between [[wave]]s with unrun waves left and no stop recorded. [[redrive]] to
+continue.
 _Avoid_: interrupted.
 
 **stopped**:
@@ -165,6 +186,13 @@ The [[agent]] CLI in the project's sandbox is too old for the configured model, 
 no run can start until it is updated — an environment fault, not the issue's.
 Update it (`vetinari build` for the default Docker image), then [[redrive]].
 _Avoid_: stale image (that is an image older than its Dockerfile, a warning only).
+
+**cleared**:
+A stopped [[campaign]] whose hold is gone (a [[prune]] removed the issue that was
+holding its [[wave]]), with unrun waves left and nothing else wrong. All it needs
+is a [[redrive]]. It is never [[idle]]: an unfinished campaign always reads held.
+Shown but never announced; there is nothing to ask.
+_Avoid_: ready, paused, idle (for an unfinished campaign).
 
 ### The six moves
 
@@ -211,7 +239,8 @@ Wave, campaign and card states are derived from their issues, one fold per level
 
 **failed** (roll-up):
 A [[wave]], campaign or card carrying at least one [[failed]] issue — the red
-"something broke" state. Outranks [[parked]]; the recovery is a [[redrive]].
+"something broke" state. Outranks [[parked]]; each failed issue's
+[[failure-cause]] gives its recovery.
 _Avoid_: halted, errored.
 
 **idle**:

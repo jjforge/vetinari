@@ -177,7 +177,7 @@ test("issueMoves keys on the exact status /api/issue emits for a failed issue, s
     { event: "spawn", ts: "2026-08-01T00:01:00.000Z", taskId: "101" },
     { event: "failed", ts: "2026-08-01T00:05:00.000Z", taskId: "101" },
   ] as unknown as Parameters<typeof reconstructIssueDetail>[0];
-  const wireStatus = reconstructIssueDetail(events, "101").status;
+  const wireStatus = reconstructIssueDetail(events, "101", { liveness: "unknown", parked: [] }).status;
   assert.equal(wireStatus, "failed");
   assert.deepEqual(issueMoves({ status: wireStatus }), { reply: false, prune: true });
 });

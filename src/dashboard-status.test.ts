@@ -19,7 +19,8 @@ import {
   stopPending,
   type CampaignStatus,
 } from "./dashboard-status.ts";
-import { campaignSettled, campaignState, reduceCampaign } from "./dashboard-lifecycle.ts";
+import { campaignSettled, campaignState, reconstructIssueDetail, reduceCampaign } from "./dashboard-lifecycle.ts";
+import { listParked, writeParkedRecord } from "./state.ts";
 import { archivedRunState } from "./dashboard-archived-runs.ts";
 import { event, type OrchestratorEvent } from "./event-log.ts";
 import type { ProjectPointer } from "./registry.ts";
@@ -1265,4 +1266,38 @@ test("buildStatus carries the campaign's merged-base gate total across its close
     event("wave-done", { ts: "2026-10-30T00:12:02.000Z", index: 1, merged: ["755"] }),
   ]);
   assert.deepEqual(buildStatus(cfgFor(dir)).baseGates, { count: 2, seconds: 120 });
+});
+
+test("reconstructIssueDetail reads a crashed run's in-flight issue parked (crash) with no live lease, matching its chip", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vetinari-status-sheet-crash-"));
+  mkdirSync(join(dir, "logs"), { recursive: true });
+  const events = [
+    event("campaign-start", { ts: "2026-08-26T23:27:59.174Z", waves: [["101"], ["202"]], slots: 8 }),
+    event("wave-start", { ts: "2026-08-26T23:28:00.000Z", index: 0, tasks: ["101"] }),
+    event("spawn", { ts: "2026-08-26T23:28:01.000Z", taskId: "101", running: 1, left: 0 }),
+  ];
+  writeJsonl(join(dir, "logs", "orchestrator.jsonl"), events);
+
+  const chip = buildStatus(cfgFor(dir), { liveness: "dead" }).waves[0].issues[0];
+  const sheet = reconstructIssueDetail(events, "101", { liveness: "dead", parked: [] });
+  assert.deepEqual([sheet.status, sheet.reason], ["parked", "crash"]);
+  assert.deepEqual([sheet.status, sheet.reason], [chip.status, chip.reason]);
+});
+
+test("reconstructIssueDetail reads an in-plan parked record parked with its reason, matching its chip", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vetinari-status-sheet-record-"));
+  mkdirSync(join(dir, "logs"), { recursive: true });
+  const events = [
+    event("campaign-start", { ts: "2026-08-26T23:27:59.174Z", waves: [["101"]], slots: 8 }),
+    event("wave-start", { ts: "2026-08-26T23:28:00.000Z", index: 0, tasks: ["101"] }),
+    event("spawn", { ts: "2026-08-26T23:28:01.000Z", taskId: "101", running: 1, left: 0 }),
+  ];
+  writeJsonl(join(dir, "logs", "orchestrator.jsonl"), events);
+  const cfg = cfgFor(dir);
+  writeParkedRecord(cfg, { taskId: "101", reason: "stalled", branch: "agent/101", question: "?" });
+
+  const chip = buildStatus(cfg, { liveness: "live" }).waves[0].issues[0];
+  const sheet = reconstructIssueDetail(events, "101", { liveness: "live", parked: listParked(cfg) });
+  assert.deepEqual([sheet.status, sheet.reason], ["parked", "stalled"]);
+  assert.deepEqual([sheet.status, sheet.reason], [chip.status, chip.reason]);
 });

@@ -417,6 +417,26 @@ test("listParkedIn skips a zero-byte record and logs it as parked-record-unreada
   );
 });
 
+test("listParkedIn skips a record whose JSON is not an object and logs it as parked-record-unreadable", () => {
+  const dir = join(tmpdir(), `vetinari-list-in-non-object-${Date.now()}`);
+  mkdirSync(join(dir, "parked"), { recursive: true });
+  writeFileSync(join(dir, "parked", "null.json"), "null");
+  writeFileSync(join(dir, "parked", "num.json"), "42");
+  parkFixture(dir, "105");
+  const logger = memoryLogger();
+
+  const recs = listParkedIn(join(dir, "parked"), logger);
+
+  assert.deepEqual(
+    recs.map((r) => r.taskId),
+    ["105"],
+  );
+  assert.deepEqual(logger.events.map((e) => [e.event, (e as { file?: string }).file, (e as { error?: string }).error]).sort(), [
+    ["parked-record-unreadable", join(dir, "parked", "null.json"), "not an object"],
+    ["parked-record-unreadable", join(dir, "parked", "num.json"), "not an object"],
+  ]);
+});
+
 test("neither parked lister returns a temp file stranded by a crashed atomic write", () => {
   const dir = join(tmpdir(), `vetinari-list-stranded-${Date.now()}`);
   mkdirSync(join(dir, "parked"), { recursive: true });

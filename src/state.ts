@@ -87,8 +87,9 @@ export const parkedDirOf = (baseLocation: string) => join(baseLocation, "parked"
 
 /**
  * Every parked record under an explicit parked directory — the gateway reads a project's live.
- * A record that will not parse (a zero-byte or torn write) is skipped and logged
- * `parked-record-unreadable`, naming the file, rather than throwing out of the whole listing —
+ * A record that will not parse (a zero-byte or torn write), or parses to something other than an
+ * object, is skipped and logged `parked-record-unreadable`, naming the file, rather than throwing
+ * out of the whole listing —
  * the guarantee `listProjects` gives registry pointers: one torn record must not take down a
  * project's dashboard or the gateway.
  */
@@ -97,11 +98,15 @@ export function listParkedIn(parkedDir: string, logger: Logger = hostLogger()): 
   const recs: ParkedRecord[] = [];
   for (const f of readdirSync(parkedDir).filter((f) => f.endsWith(".json"))) {
     const file = join(parkedDir, f);
+    let rec: unknown;
     try {
-      recs.push(JSON.parse(readFileSync(file, "utf8")) as ParkedRecord);
+      rec = JSON.parse(readFileSync(file, "utf8"));
     } catch (e) {
       logger.log("parked-record-unreadable", { file, error: String(e) });
+      continue;
     }
+    if (isParkedRecordShape(rec)) recs.push(rec as ParkedRecord);
+    else logger.log("parked-record-unreadable", { file, error: "not an object" });
   }
   return recs;
 }

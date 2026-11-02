@@ -39,6 +39,17 @@ function makeHostDeps(overrides: Partial<HostDeps> = {}) {
     scanTidy: () => ({ branches: [], fragments: [], parked: [], conflictParked: [], campaignParked: [] }),
     computeTidy,
     applyTidy: () => [],
+    env: {},
+    platform: "linux",
+    gateway: () => Promise.reject(new Error("no gateway daemon in this fake")),
+    runGatewayService: () => Promise.reject(new Error("no systemctl in this fake")),
+    defaultGatewayServiceIO: () => ({}) as ReturnType<HostDeps["defaultGatewayServiceIO"]>,
+    systemdUnitPath: () => "/units/vetinari-gateway.service",
+    resolvedGatewayUnit: () => "[Unit]\nDescription=fake",
+    writeGatewayUnit: () => assert.fail("no unit write in this fake"),
+    serveAllStatus: () => Promise.reject(new Error("no status server in this fake")),
+    listDockerBridgeSubnets: () => Promise.resolve([]),
+    waitForever: () => Promise.resolve(),
     ...overrides,
   };
   return { deps, logged, errored, exitCodes, collectCalls };
@@ -306,6 +317,10 @@ test("help, a missing mode and the moved host commands run before the config loa
     ["registry", "remove", "x"],
     ["host", "log"],
     ["tidy", "--all"],
+    ["gateway"],
+    ["gateway", "install"],
+    ["gateway", "status"],
+    ["status"],
   ]) {
     assert.equal(isHostCommand(parseArgs(argv)), true, argv.join(" "));
   }
@@ -468,4 +483,153 @@ test("tidy --all with no registered projects says there is nothing to reconcile 
   assert.deepEqual(logged, ["tidy --all: no registered projects to reconcile."]);
   assert.deepEqual(errored, []);
   assert.deepEqual(exitCodes, []);
+});
+
+// gateway: the systemd unit install, the service verbs and the foreground daemon.
+const gatewayCmd = (...args: string[]) => parseArgs(["gateway", ...args]) as HostCommand;
+const UNIT_HEADER = "vetinari gateway install → /units/vetinari-gateway.service\n\n[Unit]\nDescription=fake";
+
+test("gateway install --dry-run prints the resolved unit and its path, writing nothing", async () => {
+  const { deps, logged, errored, exitCodes } = makeHostDeps();
+  await dispatchHost(gatewayCmd("install", "--dry-run"), deps);
+  assert.deepEqual(logged, [UNIT_HEADER, "(dry run — nothing was written)"]);
+  assert.deepEqual(errored, []);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("gateway install writes the resolved unit to its path and says how to start it", async () => {
+  const written: [string, string][] = [];
+  const { deps, logged, errored, exitCodes } = makeHostDeps({ writeGatewayUnit: (path, content) => written.push([path, content]) });
+  await dispatchHost(gatewayCmd("install"), deps);
+  assert.deepEqual(written, [["/units/vetinari-gateway.service", "[Unit]\nDescription=fake"]]);
+  assert.deepEqual(logged, [
+    UNIT_HEADER,
+    "Wrote /units/vetinari-gateway.service. Reload and start it:\n" +
+      "  systemctl --user daemon-reload\n" +
+      "  systemctl --user enable --now vetinari-gateway   # start now + at every login\n" +
+      '  loginctl enable-linger "$USER"                       # and at boot\n' +
+      "Re-run `vetinari gateway install` after a node or tsx upgrade — the unit pins their absolute paths.",
+  ]);
+  assert.deepEqual(errored, []);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("each gateway service verb exits with the code its systemctl run returns", async () => {
+  const io = {} as ReturnType<HostDeps["defaultGatewayServiceIO"]>;
+  for (const [verb, code] of [
+    ["start", 0],
+    ["stop", 1],
+    ["restart", 5],
+    ["status", 3],
+  ] as const) {
+    const calls: [string, unknown][] = [];
+    const { deps, logged, exitCodes } = makeHostDeps({
+      defaultGatewayServiceIO: () => io,
+      runGatewayService: (v, given) => (calls.push([v, given]), Promise.resolve(code)),
+      gateway: () => assert.fail("a service verb does not run the daemon"),
+    });
+    await dispatchHost(gatewayCmd(verb), deps);
+    assert.deepEqual(calls, [[verb, io]], verb);
+    assert.deepEqual(exitCodes, [code], verb);
+    assert.deepEqual(logged, [], verb);
+  }
+});
+
+test("a bare gateway, or any other first token, runs the daemon in the foreground and exits clean when it stops", async () => {
+  for (const args of [[], ["serve"]]) {
+    let ran = 0;
+    const { deps, logged, errored, exitCodes } = makeHostDeps({ gateway: () => (ran++, Promise.resolve()) });
+    await dispatchHost(gatewayCmd(...args), deps);
+    assert.equal(ran, 1, args.join(" "));
+    assert.deepEqual([logged, errored, exitCodes], [[], [], []], args.join(" "));
+  }
+});
+
+test("on macOS, gateway install and the service verbs reject with the systemd Refusal; the bare daemon still runs", async () => {
+  for (const args of [["install"], ["install", "--dry-run"], ["start"], ["stop"], ["restart"], ["status"]]) {
+    const { deps, logged, exitCodes } = makeHostDeps({ platform: "darwin" });
+    await assert.rejects(
+      dispatchHost(gatewayCmd(...args), deps),
+      (err: unknown) =>
+        err instanceof Refusal &&
+        err.message.startsWith("vetinari gateway install/status/start/stop/restart need systemd, which macOS doesn't have."),
+      args.join(" "),
+    );
+    assert.deepEqual([logged, exitCodes], [[], []], args.join(" "));
+  }
+  let ran = 0;
+  const { deps } = makeHostDeps({ platform: "darwin", gateway: () => (ran++, Promise.resolve()) });
+  await dispatchHost(gatewayCmd(), deps);
+  assert.equal(ran, 1);
+});
+
+// status: the one dashboard over the host registry, served until the process is killed.
+const statusCmd = (...args: string[]) => parseArgs(["status", ...args]) as HostCommand;
+type ServeOpts = Parameters<HostDeps["serveAllStatus"]>[1];
+
+/** Run `status` with a fake server that records its call, and a park that resolves. */
+const runStatus = async (cmd: HostCommand, overrides: Partial<HostDeps> = {}) => {
+  const served: [string, ServeOpts][] = [];
+  const order: string[] = [];
+  const h = makeHostDeps({
+    serveAllStatus: (dir, opts) => (served.push([dir, opts]), order.push("serve"), Promise.resolve() as never),
+    waitForever: () => (order.push("park"), Promise.resolve()),
+    ...overrides,
+  });
+  await dispatchHost(cmd, h.deps);
+  return { ...h, served, order };
+};
+
+test("status serves the registry dashboard on 127.0.0.1:8765 by default, then parks", async () => {
+  const { served, order, logged, errored, exitCodes } = await runStatus(statusCmd());
+  assert.equal(served.length, 1);
+  assert.equal(served[0][0], "/gateway");
+  assert.equal(served[0][1].port, 8765);
+  assert.equal(served[0][1].host, "127.0.0.1");
+  assert.deepEqual(order, ["serve", "park"]);
+  assert.deepEqual([logged, errored, exitCodes], [[], [], []]);
+});
+
+test("status takes VETINARI_STATUS_PORT and VETINARI_STATUS_HOST from the environment when no flag is given", async () => {
+  const env = { VETINARI_STATUS_PORT: "9100", VETINARI_STATUS_HOST: "0.0.0.0" };
+  const { served } = await runStatus(statusCmd(), { env });
+  assert.deepEqual([served[0][1].port, served[0][1].host], [9100, "0.0.0.0"]);
+  // An environment-supplied empty port keeps its old reading: port 0 (any free port).
+  const empty = await runStatus(statusCmd(), { env: { VETINARI_STATUS_PORT: "" } });
+  assert.equal(empty.served[0][1].port, 0);
+});
+
+test("status --port and --host win over the environment", async () => {
+  const env = { VETINARI_STATUS_PORT: "9100", VETINARI_STATUS_HOST: "0.0.0.0" };
+  const { served } = await runStatus(statusCmd("--port", "9200", "--host", "::1"), { env });
+  assert.deepEqual([served[0][1].port, served[0][1].host], [9200, "::1"]);
+});
+
+test("status lists the Docker bridge subnets through the injected lister, so agent containers are refused", async () => {
+  const { served } = await runStatus(statusCmd(), { listDockerBridgeSubnets: () => Promise.resolve(["172.18.0.0/16"]) });
+  assert.deepEqual(await served[0][1].dockerPeerSubnets?.(), ["172.18.0.0/16"]);
+});
+
+test("status with a --port that is not a non-negative integer, or with no value, rejects with the Refusal and serves nothing", async () => {
+  for (const args of [["--port"], ["--port", "x"], ["--port", "-1"], ["--port", "1.5"], ["--port", ""]]) {
+    const { deps } = makeHostDeps({ serveAllStatus: () => assert.fail("refused before serving") });
+    await assert.rejects(
+      dispatchHost(statusCmd(...args), deps),
+      (err: unknown) => err instanceof Refusal && err.message === "status --port needs a non-negative integer",
+      JSON.stringify(args),
+    );
+  }
+  const { deps } = makeHostDeps({ env: { VETINARI_STATUS_PORT: "nope" }, serveAllStatus: () => assert.fail("refused before serving") });
+  await assert.rejects(dispatchHost(statusCmd(), deps), new Refusal("status --port needs a non-negative integer"));
+});
+
+test("status with --host given no value rejects with the Refusal and serves nothing", async () => {
+  for (const args of [["--host"], ["--host", ""]]) {
+    const { deps } = makeHostDeps({ serveAllStatus: () => assert.fail("refused before serving") });
+    await assert.rejects(
+      dispatchHost(statusCmd(...args), deps),
+      (err: unknown) => err instanceof Refusal && err.message === "status --host needs a host, e.g. 127.0.0.1 or 0.0.0.0",
+      JSON.stringify(args),
+    );
+  }
 });

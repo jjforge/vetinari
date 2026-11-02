@@ -18,10 +18,15 @@ import { hostLogTarget, readHostLog, readHostLogLines, renderHostEvent } from ".
 import { applyTidy, computeTidy, describeRegistryDedup, describeTidy, scanTidy, tidyIsEmpty, type TidyTarget } from "./merge.ts";
 import { Refusal } from "./refusal.ts";
 import { computeRegistryDedup, gatewayConfigDir, listProjects, removePointer } from "./registry.ts";
+import { listDockerBridgeSubnets } from "./docker-peers.ts";
+import { gateway } from "./gateway.ts";
+import { defaultGatewayServiceIO, gatewayServiceUnsupported, runGatewayService } from "./gateway-service.ts";
+import { resolvedGatewayUnit, systemdUnitPath, writeGatewayUnit } from "./migrate.ts";
+import { serveAllStatus } from "./status.ts";
 
 /** The `Command` kinds `dispatchHost` owns; every other kind is a project command for `dispatch`. */
 export type HostCommand =
-  Extract<Command, { kind: "changelog" | "registry" | "host" | "tidy" | "help" }> | { kind: "usage"; missing: true };
+  Extract<Command, { kind: "changelog" | "registry" | "host" | "tidy" | "gateway" | "status" | "help" }> | { kind: "usage"; missing: true };
 
 /** Does `cmd` run before the config load, through `dispatchHost`? */
 export function isHostCommand(cmd: Command): cmd is HostCommand {
@@ -30,6 +35,8 @@ export function isHostCommand(cmd: Command): cmd is HostCommand {
     case "registry":
     case "host":
     case "tidy":
+    case "gateway":
+    case "status":
     case "help":
       return true;
     case "usage":
@@ -69,6 +76,19 @@ export interface HostDeps {
   scanTidy: typeof scanTidy;
   computeTidy: typeof computeTidy;
   applyTidy: typeof applyTidy;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  /** The foreground gateway daemon; resolves when it stops (a SIGTERM is a clean stop). */
+  gateway: () => Promise<void>;
+  runGatewayService: typeof runGatewayService;
+  defaultGatewayServiceIO: typeof defaultGatewayServiceIO;
+  systemdUnitPath: typeof systemdUnitPath;
+  resolvedGatewayUnit: typeof resolvedGatewayUnit;
+  writeGatewayUnit: typeof writeGatewayUnit;
+  serveAllStatus: typeof serveAllStatus;
+  listDockerBridgeSubnets: () => Promise<string[]>;
+  /** Park a server that must stay up: never resolves for real; a test's resolves. */
+  waitForever: () => Promise<void>;
 }
 
 /** The real effects `src/cli.mts` runs a host command with. */
@@ -102,6 +122,17 @@ export function defaultHostDeps(): HostDeps {
     scanTidy,
     computeTidy,
     applyTidy,
+    env: process.env,
+    platform: process.platform,
+    gateway: () => gateway(),
+    runGatewayService,
+    defaultGatewayServiceIO,
+    systemdUnitPath,
+    resolvedGatewayUnit,
+    writeGatewayUnit,
+    serveAllStatus,
+    listDockerBridgeSubnets: () => listDockerBridgeSubnets(),
+    waitForever: () => new Promise<never>(() => {}),
   };
 }
 
@@ -116,6 +147,10 @@ export async function dispatchHost(cmd: HostCommand, deps: HostDeps): Promise<vo
       return hostLog(cmd, deps);
     case "tidy":
       return tidy(cmd, deps);
+    case "gateway":
+      return gatewayCommand(cmd, deps);
+    case "status":
+      return statusCommand(cmd, deps);
     case "help":
       // Help is not a refusal (ADR: CLI exit codes): usage on stdout, no exit code set.
       deps.log(renderUsage());
@@ -309,4 +344,67 @@ async function tidy(cmd: Extract<Command, { kind: "tidy" }>, deps: HostDeps): Pr
     }
   }
   if (!cmd.apply) deps.log("\n(dry run — nothing changed; pass --apply to act)");
+}
+
+/**
+ * The gateway is a HOST-level daemon fronting every registered project, not a
+ * per-project mode — it reads each project's config and secrets live from the registry,
+ * so it runs before the strict cwd config load (which its own directory need not satisfy).
+ */
+async function gatewayCommand(cmd: Extract<Command, { kind: "gateway" }>, deps: HostDeps): Promise<void> {
+  // macOS has no systemd: refuse install and the lifecycle verbs before resolving a
+  // unit path or spawning systemctl. Bare `gateway` (the foreground daemon) still runs.
+  const unsupported = gatewayServiceUnsupported(deps.platform, cmd.args);
+  if (unsupported) throw new Refusal(unsupported);
+  // `gateway install` writes THIS host's resolved unit — a fully absolute node +
+  // tsx-loader + cli invocation — to systemdUnitPath(). The unit can't be a static
+  // committed file: the per-host absolute launch chain (and the crash-loop it fixes,
+  // #133) is what a static `bash -lc 'exec vetinari …'` unit could never carry.
+  if (cmd.sub === "install") {
+    const path = deps.systemdUnitPath();
+    const content = deps.resolvedGatewayUnit();
+    deps.log(`vetinari gateway install → ${path}\n\n${content}`);
+    if (cmd.dryRun) {
+      deps.log("(dry run — nothing was written)");
+    } else {
+      deps.writeGatewayUnit(path, content);
+      deps.log(
+        `Wrote ${path}. Reload and start it:\n` +
+          `  systemctl --user daemon-reload\n` +
+          `  systemctl --user enable --now vetinari-gateway   # start now + at every login\n` +
+          `  loginctl enable-linger "$USER"                       # and at boot\n` +
+          `Re-run \`vetinari gateway install\` after a node or tsx upgrade — the unit pins their absolute paths.`,
+      );
+    }
+    return;
+  }
+  // Service lifecycle: `status|start|stop|restart` wrap `systemctl --user <verb>
+  // vetinari-gateway` (the user unit `gateway install` writes), propagating its exit
+  // code so scripts can rely on it. Any other first token — including none — runs the
+  // daemon in the FOREGROUND, which is what the systemd unit's ExecStart invokes.
+  if (cmd.sub !== "daemon") {
+    deps.setExitCode(await deps.runGatewayService(cmd.sub, deps.defaultGatewayServiceIO()));
+    return;
+  }
+  await deps.gateway();
+}
+
+/**
+ * `status` is one dashboard over the host registry, not a per-project mode (ADR 0006):
+ * auto-register always populates the registry, so `serveAllStatus` fronts every
+ * registered project — a single, no-gateway project is just a one-entry dropdown. Like
+ * the gateway, it reads the host registry live and runs before the strict cwd config
+ * load (no project config in cwd is fine).
+ */
+async function statusCommand(cmd: Extract<Command, { kind: "status" }>, deps: HostDeps): Promise<void> {
+  // A trailing `--port` (raw value "") is a missing port, refused like a bad one; an
+  // environment-supplied empty port keeps its old reading (port 0).
+  const port = cmd.port === undefined ? Number(deps.env.VETINARI_STATUS_PORT ?? 8765) : cmd.port === "" ? NaN : Number(cmd.port);
+  const host = cmd.host ?? deps.env.VETINARI_STATUS_HOST ?? "127.0.0.1";
+  if (!Number.isInteger(port) || port < 0) throw new Refusal("status --port needs a non-negative integer");
+  if (!host) throw new Refusal("status --host needs a host, e.g. 127.0.0.1 or 0.0.0.0");
+  await deps.serveAllStatus(deps.gatewayConfigDir, { port, host, dockerPeerSubnets: () => deps.listDockerBridgeSubnets() });
+  // serveAllStatus resolves once it is listening; the server must then stay up, so park
+  // here instead of returning (the CLI exits once this resolves, killing the server).
+  await deps.waitForever();
 }

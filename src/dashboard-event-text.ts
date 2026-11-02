@@ -7,6 +7,7 @@ import { festiveWaveName } from "./festive-names.ts";
 import type { GreenEvent, MergedEvent, OrchestratorEvent } from "./event-log.ts";
 import type { ParkedRecord } from "./state.ts";
 import { hash, normalize } from "./issue-id.ts";
+import { failureDetailLine } from "./failure-detail.ts";
 
 /**
  * The festive-name offset for a campaign, derived from its `campaign-start` (design §2.1:
@@ -154,8 +155,11 @@ export function describeEvent(e: OrchestratorEvent, opts: { festive?: { offset: 
       return e.reason === "conflict"
         ? `${hash(e.taskId)} parked — merge conflict, resolve it`
         : `${hash(e.taskId)} parked${e.reason ? `: ${e.reason}` : ""}`;
-    case "failed":
-      return `${hash(e.taskId)} failed — could not be made green`;
+    case "failed": {
+      // One event at a time, so no cause: telling `run` from `merge` needs the earlier `green`.
+      const line = failureDetailLine(e.detail);
+      return line ? `${hash(e.taskId)} failed: ${line}` : `${hash(e.taskId)} failed`;
+    }
     case "re-admit":
       return e.gate
         ? `${hash(e.taskId)} retrying failed check — ${e.gate}`

@@ -97,11 +97,11 @@ test("a failed stop names the failure and the redrive/prune recovery", () => {
   assert.equal(
     out,
     "✖ campaign failed at wave 1/2 — #101 failed; merged #102 kept, 1 wave not started\n" +
-      "recover: fix it forward or `vetinari prune 101`, then `vetinari redrive`",
+      "recover: Fix it forward or `vetinari prune 101`, then `vetinari redrive`.",
   );
 });
 
-test("an issue-parked stop offers answer/prune, then redrive", () => {
+test("an issue-parked stop says an answer resumes the campaign on its own, and only a prune needs a redrive (#688)", () => {
   const out = formatStop({
     kind: "issue-parked",
     index: 0,
@@ -112,7 +112,7 @@ test("an issue-parked stop offers answer/prune, then redrive", () => {
   assert.equal(
     out,
     "🅿 campaign parked at wave 1/2 — #102 awaiting a human; merged #101 kept, 1 wave not started\n" +
-      'recover: `vetinari answer 102 "…"` (or resolve) or `vetinari prune 102`, then `vetinari redrive`',
+      'recover: Answer with `vetinari answer 102 "…"` (the campaign resumes on its own), or `vetinari prune 102` then `vetinari redrive`.',
   );
 });
 
@@ -127,7 +127,7 @@ test("a member-stopped stop names every held member and points at redrive, never
   assert.equal(
     out,
     "🅿 campaign parked at wave 1/2 — #102, #103 stopped mid-run (stopped); merged #101 kept, 1 wave not started\n" +
-      "recover: `vetinari redrive` (or `vetinari prune 102`)",
+      "recover: `vetinari redrive` to resume it (or `vetinari prune 102`).",
   );
 });
 
@@ -136,7 +136,7 @@ test("an outdated-agent stop names the held members and points at `vetinari buil
   assert.equal(
     out,
     "🅿 campaign parked at wave 1/2 — #102, #103: the agent CLI is too old for the model (outdated-agent); merged #101 kept, 1 wave not started\n" +
-      "recover: update the agent CLI in the project's sandbox (`vetinari build` for the default Docker image), then `vetinari redrive`",
+      "recover: Update the agent CLI in the project's sandbox (`vetinari build` for the default Docker image), then `vetinari redrive`.",
   );
 });
 
@@ -150,7 +150,7 @@ test("a red-base stop points at fix-forward then redrive", () => {
   assert.equal(
     out,
     "🅿 campaign parked at wave 2/3 — merged base is red (red-base); merged #201 kept, 1 wave not started\n" +
-      "recover: fix forward on the base, then `vetinari redrive` — or `vetinari prune <id>`",
+      "recover: Fix forward on the base, then `vetinari redrive` (or `vetinari prune <id>`).",
   );
 });
 
@@ -159,7 +159,7 @@ test("a conflict stop resolves on the base, then redrives — or prunes the firs
   assert.equal(
     out,
     "🅿 campaign parked at wave 1/2 — merge conflict on #102 (conflict); merged #101 kept, 1 wave not started\n" +
-      "recover: resolve the conflict on the base, then `vetinari redrive` (or `vetinari prune 102`)",
+      "recover: Resolve the conflict on the base, then `vetinari redrive` (or `vetinari prune 102`).",
   );
 });
 
@@ -174,7 +174,7 @@ test("a stranded-conflict stop offers redrive or redrive --auto-prune", () => {
   assert.equal(
     out,
     "🅿 campaign parked at wave 1/2 — conflict stranded #201 in a later wave; merged #101 kept, 1 wave not started\n" +
-      "recover: resolve the conflict then `vetinari redrive`, or `vetinari redrive --auto-prune`",
+      "recover: Resolve the conflict on the base, then `vetinari redrive`, or `vetinari redrive --auto-prune`.",
   );
 });
 
@@ -198,7 +198,10 @@ test("a --json reporter suppresses human lines (raw events go to the log echo in
 
 test("a stopped stop names the wave, the stop, and `vetinari redrive` (#403)", () => {
   const out = formatStop({ kind: "stopped", index: 1, total: 3, merged: ["101"] });
-  assert.equal(out, "🅿 campaign parked at wave 2/3 — stopped; merged #101 kept, 1 wave not started\n" + "recover: `vetinari redrive`");
+  assert.equal(
+    out,
+    "🅿 campaign parked at wave 2/3 — stopped; merged #101 kept, 1 wave not started\n" + "recover: `vetinari redrive` to resume it.",
+  );
 });
 
 test("formatSlowGates names a history flag's gate, both medians and the runs behind each (#445)", () => {

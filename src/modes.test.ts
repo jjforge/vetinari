@@ -11,27 +11,21 @@ import {
   build,
   buildImageCommand,
   campaign,
-  campaignFailedNotice,
-  campaignStoppedNotice,
   childSpawnEnv,
   graceWaitForAnswer,
   childSpawnOptions,
-  conflictParkedNotice,
-  memberParkedNotice,
   markMergedIssues,
   reconcileResumeWave,
-  strandedConflictNotice,
   waveParkReason,
   queue,
   requireTelegram,
   resolveTitles,
   warnIfTelegramUnconfigured,
-  campaignParkedNotice,
   type BaselineDeps,
   type CampaignDeps,
   type RunSpawner,
 } from "./modes.ts";
-import { integrateGreens, VETINARI_PATHS_GATE } from "./merge.ts";
+import { integrateGreens, VETINARI_PATHS_GATE, type IntegrateResult } from "./merge.ts";
 import type { ChildStart } from "./child-run.ts";
 import { packageScopedFileSet, type FileSetOf } from "./fileset.ts";
 import { loggerForRun, memoryLogger, type MemoryLogger } from "./log.ts";
@@ -198,65 +192,6 @@ test("markMergedIssues calls the configured onIssueMerged seam with exactly the 
   assert.deepEqual(seen, ["101", "102", "103"]);
 });
 
-test("campaignParkedNotice draws attention to a paused campaign whose greens stay merged, carrying the gate detail", () => {
-  const notice = campaignParkedNotice("acme", 2, ["101", "102"], "main", "gate line\nGATE FAILED");
-  // Routed to the alerting channel — a wave-park demands a human, like the old halt did.
-  assert.equal(notice.category, "failure");
-  assert.equal(notice.event, "campaign-parked");
-  // Header follows the §10 skeleton in the settled words: emoji · project · STATE · context.
-  assert.ok(notice.text.startsWith("🅿️ acme · PARKED · wave 2"));
-  // The operator is told which greens stay merged, on which base, and that it paused.
-  assert.ok(notice.text.includes("101, 102"));
-  assert.ok(notice.text.includes("main"));
-  assert.ok(/pause/i.test(notice.text));
-  // No machine-named culprit: the notice says the failure is unattributable.
-  assert.ok(/no attributable culprit/i.test(notice.text));
-  // Self-contained recovery: it names the exact commands to type (folded from #170), in the settled verb.
-  assert.ok(notice.text.includes("vetinari redrive"));
-  assert.ok(notice.text.includes("prune <issue>"));
-  // The gate report tail rides along so the human sees why it went red.
-  assert.ok(notice.text.includes("GATE FAILED"));
-});
-
-test("memberParkedNotice names the members awaiting a human and points at answering them, not at a red base", () => {
-  const notice = memberParkedNotice("acme", 2, ["102"], ["101"], "main");
-  // Routed like every other campaign park — a paused campaign demands a human.
-  assert.equal(notice.category, "failure");
-  assert.equal(notice.event, "campaign-parked");
-  assert.ok(notice.text.startsWith("🅿️ acme · PARKED · wave 2"));
-  // Names the parked member, the green kept merged, and the base it stays on.
-  assert.ok(notice.text.includes("#102"));
-  assert.ok(notice.text.includes("101"));
-  assert.ok(notice.text.includes("main"));
-  // The move is to answer the member (an answer redrives), or prune it and redrive.
-  assert.ok(notice.text.includes("vetinari answer"));
-  assert.ok(notice.text.includes("vetinari redrive"));
-  // The base gated green — no red-base wording, nothing to fix forward.
-  assert.ok(!/gated red|attributable|fix-forward/i.test(notice.text), notice.text);
-});
-
-test("conflictParkedNotice asks for the conflict to be resolved on the base, then a redrive (#578)", () => {
-  const n = conflictParkedNotice("acme", 1, ["640"], ["101"], "main");
-  assert.ok(n.text.includes("resolve the conflict on the base, then `vetinari redrive` (or `prune <issue>`)"), n.text);
-  assert.ok(!n.text.includes("on the branch"), n.text);
-});
-
-test("strandedConflictNotice draws a human to a campaign paused by a quarantine that orphaned later-wave dependents", () => {
-  const notice = strandedConflictNotice("acme", 1, [{ target: "640", removed: ["640", "701"], dropped: ["701"] }], "main");
-  // Routed to the alerting channel — a paused campaign demands a human, like a wave-park.
-  assert.equal(notice.category, "failure");
-  assert.equal(notice.event, "campaign-parked");
-  // Header follows the §10 skeleton in the settled words: emoji · project · STATE · context.
-  assert.ok(notice.text.startsWith("🅿️ acme · PARKED · wave 1"));
-  // Names the conflicted issue and the dependents it stranded.
-  assert.ok(notice.text.includes("640"));
-  assert.ok(notice.text.includes("701"));
-  assert.ok(/pause/i.test(notice.text));
-  // Points at both recovery paths, each by its exact command (folded from #170), in the settled verb.
-  assert.ok(notice.text.includes("vetinari redrive"));
-  assert.ok(notice.text.includes("campaign --auto-prune"));
-});
-
 test("autoPruneNotice reports the pruned dependents and that the campaign ran on", () => {
   const notice = autoPruneNotice("acme", 1, [{ target: "640", removed: ["640", "701"], dropped: ["701"] }]);
   // Informational — the campaign continued, so it rides the progress channel.
@@ -274,15 +209,8 @@ test("autoPruneNotice reports the pruned dependents and that the campaign ran on
 const RETIRED_IN_NOTICES = /quarantin|wave-park|batch|queue|--resume/i;
 
 test("no notice builder renders a retired word — the settled vocabulary reaches operators (§10, §13.1)", () => {
-  // Every operator notice a park/failure/prune builds, rendered with representative args.
-  const built = [
-    campaignParkedNotice("acme", 2, ["101", "102"], "main", "gate line\nGATE FAILED"),
-    campaignFailedNotice("acme", 3, ["101"], ["102"], "main"),
-    strandedConflictNotice("acme", 1, [{ target: "640", removed: ["640", "701"], dropped: ["701"] }], "main"),
-    conflictParkedNotice("acme", 1, ["640"], ["101"], "main"),
-    memberParkedNotice("acme", 2, ["102"], ["101"], "main"),
-    autoPruneNotice("acme", 1, [{ target: "640", removed: ["640", "701"], dropped: ["701"] }]),
-  ];
+  // The wave-end notices are checked in wave-end.test.ts; the auto-prune notice is built here.
+  const built = [autoPruneNotice("acme", 1, [{ target: "640", removed: ["640", "701"], dropped: ["701"] }])];
   for (const n of built) assert.ok(!RETIRED_IN_NOTICES.test(n.text), `retired word in: ${n.text}`);
 });
 
@@ -3058,16 +2986,6 @@ test("childSpawnOptions puts a child run in its own process group and carries VE
   assert.equal(opts.env?.VETINARI_RESUME_SESSION, "s1");
 });
 
-test("campaignStoppedNotice is a campaign-park notice whose recovery is a plain redrive (#403)", () => {
-  const n = campaignStoppedNotice("demo", 2, ["101"], "main");
-  assert.equal(n.event, "campaign-parked");
-  assert.match(n.text, /PARKED/);
-  assert.match(n.text, /wave 2/);
-  assert.match(n.text, /101/);
-  assert.match(n.text, /Recover:.*`vetinari redrive`/);
-  assert.equal(n.category, campaignParkedNotice("demo", 2, [], "main", "").category);
-});
-
 test("a wave held by a `stopped` member (no operator stop) points at redrive, never at answering it (#441)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "vetinari-member-stopped-"));
   const cfg = harnessCfg(dir);
@@ -3107,6 +3025,68 @@ test("a wave held by a `stopped` member (no operator stop) points at redrive, ne
   assert.ok(!/answer/i.test(notice.text), notice.text);
   assert.ok(!/by an operator/i.test(notice.text), notice.text);
 });
+
+test("a wave held on a question says the answer resumes the campaign, never to redrive after answering (#688)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vetinari-question-hold-"));
+  const cfg = harnessCfg(dir);
+  const host: HostCeiling = { configDir: join(dir, "host"), ceiling: 4, weight: 1 };
+  // 102 blocked on a question: it parked itself and exited 2; 101 went green.
+  const childRun: CampaignDeps["spawnRun"] = async (id) => {
+    if (id !== "102") return 0;
+    writeParkedRecord(cfg, { taskId: "102", reason: "question", branch: "agent/102", question: "which way?" });
+    return 2;
+  };
+
+  const lines = await captureLines(() => campaign(cfg, [["101", "102"], ["201"]], host, undefined, {}, gitFreeDeps(cfg, childRun)));
+
+  const recover = lines.flatMap((l) => l.split("\n")).find((l) => l.startsWith("recover:"));
+  assert.ok(recover, `no recover line printed: ${lines.join("\n")}`);
+  assert.ok(recover.includes("(the campaign resumes on its own)"), recover);
+  const beforePrune = recover.slice(0, recover.indexOf("`vetinari prune 102`"));
+  assert.ok(!beforePrune.includes("vetinari redrive"), recover);
+  const notice = listOutbox(cfg).find((n) => n.event === "campaign-parked");
+  assert.ok(notice?.text.includes(`Recover: ${recover.slice("recover: ".length)}`), notice?.text);
+});
+
+/** A wave whose green 640 collides at merge on both passes (so it parks `conflict`) and strands 701 in
+ * the next wave; `second` is the retry's integration pass, which may also gate the base red. */
+const strandingConflictDeps = (cfg: ResolvedConfig, second: Partial<IntegrateResult>, exitOf: (id: string) => number): CampaignDeps => {
+  cfg.blockedBy = (id: string) => (id.replace(/^#/, "") === "701" ? ["640"] : []);
+  let pass = 0;
+  return {
+    ...gitFreeDeps(cfg, async (id) => exitOf(id)),
+    integrate: async (_cfg, greens) => {
+      const conflicts = [{ taskId: "640", paths: ["f.txt"], base: "abc1234", detail: "CONFLICT" }];
+      pass++;
+      return pass === 1 ? { merged: greens.filter((g) => g !== "640"), conflicts } : { merged: [], conflicts, ...second };
+    },
+  };
+};
+
+for (const [ending, second, exitOf] of [
+  ["failed", {}, (id: string) => (id === "102" ? 1 : 0)],
+  ["red-base", { parked: { reason: "red-base", detail: "GATE FAILED" } }, () => 0],
+] as const) {
+  test(`a ${ending} wave beside a conflict-parked green runs no stranded check — no prune, no auto-prune notice (#688)`, async () => {
+    for (const autoPrune of [false, true]) {
+      const dir = mkdtempSync(join(tmpdir(), `vetinari-${ending}-conflict-`));
+      const cfg = harnessCfg(dir);
+      const host: HostCeiling = { configDir: join(dir, "host"), ceiling: 4, weight: 1 };
+      const deps = strandingConflictDeps(cfg, second, exitOf);
+      const outcome = await silenceConsole(() => campaign(cfg, [["101", "102", "640"], ["701"]], host, undefined, { autoPrune }, deps));
+      assert.equal(outcome, ending === "failed" ? "failed" : "parked");
+      assert.ok(!readEventLog(cfg).some((e) => e.event === "prune"), `a prune was logged (autoPrune ${autoPrune})`);
+      assert.ok(!listOutbox(cfg).some((n) => n.event === "prune"), `an auto-prune notice went out (autoPrune ${autoPrune})`);
+      if (ending === "red-base") {
+        const parked = readEventLog(cfg).filter((e): e is CampaignParkedEvent => e.event === "campaign-parked");
+        assert.deepEqual(
+          parked.map((p) => p.reason),
+          ["red-base"],
+        );
+      }
+    }
+  });
+}
 
 test("redrive after a stop re-runs the stopped member and lands the banked green without rerunning it (#403)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "vetinari-stop-redrive-"));

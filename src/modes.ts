@@ -2,7 +2,7 @@ import { execFileSync, spawn, type ChildProcess, type ExecFileSyncOptionsWithStr
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ResolvedConfig } from "./config.ts";
-import type { CampaignDoneEvent, CampaignStartEvent, WaveDoneEvent, WaveStartEvent } from "./event-log.ts";
+import type { CampaignDoneEvent, CampaignStartEvent, WaveStartEvent } from "./event-log.ts";
 import { describeFragmentNearMisses } from "./changelog.ts";
 import { runGates } from "./gate.ts";
 import { readSlowGateLogs, slowGatesAtSettle } from "./slow-gates.ts";
@@ -52,8 +52,6 @@ import {
   formatResume,
   formatResumeNothing,
   formatSlowGates,
-  formatStop,
-  formatWaveDone,
   formatWaveStart,
   formatWaveTimeSplit,
   makeReporter,
@@ -61,6 +59,9 @@ import {
   waveTimeSplit,
 } from "./report.ts";
 import { acquireSlot, deregisterProject, registerProject, releaseSlot, type HostCeiling } from "./lease.ts";
+import { announceWaveEnd, decideWaveEnd, describeConflictImpacts, type WaveEnd } from "./wave-end.ts";
+
+export { waveParkReason } from "./wave-end.ts";
 
 /**
  * A campaign's terminal verdict (design §5 step 6, §15): `done` only when the last wave
@@ -641,225 +642,6 @@ export async function markMergedIssues(
 }
 
 /**
- * The operator-facing notice a campaign-park enqueues (ADR 0013). The merged base gated red
- * with no attributable culprit — every issue passed alone — so the wave's greens stay
- * merged on the base and the campaign pauses for a human to resolve: fix forward and
- * resume, or prune a suspect. `category: "failure"` routes it to the same alert channel
- * the old halt used, since a paused red base demands attention; the gate-report `detail`
- * tail rides along so the human sees why it went red. Pure, so the wording and routing are
- * checkable without running a campaign.
- */
-export function campaignParkedNotice(project: string, waveNumber: number, merged: string[], baseBranch: string, detail: string): Notice {
-  return notice({
-    emoji: "🅿️",
-    project,
-    state: "PARKED",
-    context: `wave ${waveNumber}`,
-    signal: `Base gated red, no attributable culprit — greens (${merged.join(", ") || "none"}) kept on ${baseBranch}, campaign paused.`,
-    recover: "`vetinari redrive` (after fix-forward) or `prune <issue>`",
-    detail,
-    category: "failure",
-    event: "campaign-parked",
-  });
-}
-
-/**
- * The operator-facing notice an operator stop enqueues (#403): `vetinari stop` or a Ctrl-C parked the
- * campaign at a wave boundary (or, with `--now`, mid-wave with its runs stopped and their work kept).
- * The greens already merged stay on the base and a plain `redrive` resumes it. The same category as
- * every other campaign park. Pure, so the wording and routing are checkable without a campaign.
- */
-export function campaignStoppedNotice(project: string, waveNumber: number, merged: string[], baseBranch: string): Notice {
-  return notice({
-    emoji: "🅿️",
-    project,
-    state: "PARKED",
-    context: `wave ${waveNumber}`,
-    signal: `Stopped by an operator — greens (${merged.join(", ") || "none"}) kept on ${baseBranch}, campaign paused.`,
-    recover: "`vetinari redrive`",
-    category: "failure",
-    event: "campaign-parked",
-  });
-}
-
-/**
- * The operator-facing notice a campaign-failure enqueues (design §5 step 5). A wave drained with a
- * member the agent could not make green (its child `run` exited non-zero); the wave's greens were still
- * integrated, then the campaign stopped as failed — failure outranks parked (ADR 0019). `category:
- * "failure"` routes it to the alert channel a wave-park uses, since a failed campaign demands attention.
- * The failed issue's branch and worktree are kept (only the merged greens were cleaned up), so the human
- * can fix it forward or prune it. Pure, so the wording and routing are checkable without a campaign.
- */
-export function campaignFailedNotice(project: string, waveNumber: number, merged: string[], failed: string[], baseBranch: string): Notice {
-  return notice({
-    emoji: "❌",
-    project,
-    state: "FAILED",
-    context: `wave ${waveNumber}`,
-    signal: `${failed.join(", ")} failed — greens (${merged.join(", ") || "none"}) kept merged on ${baseBranch}, campaign stopped. The failed branch/worktree are kept.`,
-    recover: "fix it forward then `vetinari redrive`, or `prune <issue>`",
-    category: "failure",
-    event: "campaign-failed",
-  });
-}
-
-/**
- * Render each conflicted issue and the dependents it stranded as `#640 → #701, #702`,
- * one per line — the shared body both conflict notices show so a human reads the same
- * blast radius whether the campaign paused or pruned on.
- */
-function describeConflictImpacts(impacts: StrandedImpact[]): string {
-  return impacts.map((i) => `  #${i.target} → ${i.dropped.map((d) => `#${d}`).join(", ")}`).join("\n");
-}
-
-/**
- * The operator-facing notice a stranded-conflict pause enqueues (ADR 0013). A merge conflict
- * parked an issue whose dependents sit in later, unstarted waves — a blast-radius
- * call that belongs to a human — so the campaign pauses at the wave boundary with the
- * greens already merged left in place. `category: "failure"` routes it to the alert
- * channel a red base uses. The human has two moves: resolve the conflict-parked issue's
- * conflict and resume, or re-run with `--auto-prune` to prune the stranded dependents
- * and continue. Pure, so the wording and routing are checkable without a campaign.
- */
-export function strandedConflictNotice(project: string, waveNumber: number, impacts: StrandedImpact[], baseBranch: string): Notice {
-  return notice({
-    emoji: "🅿️",
-    project,
-    state: "PARKED",
-    context: `wave ${waveNumber}`,
-    signal: `A merge conflict stranded dependents in later waves — greens kept on ${baseBranch}, campaign paused.`,
-    detail: `Conflicted → orphaned:\n${describeConflictImpacts(impacts)}`,
-    recover: "`vetinari redrive` (after resolving the conflict) or `campaign --auto-prune` to prune and continue",
-    category: "failure",
-    event: "campaign-parked",
-  });
-}
-
-/**
- * The operator-facing notice a merge-conflict park enqueues when it holds the wave
- * (design §5 step 5). One or more greens conflicted at merge, again after their retry, and are parked as `conflict`,
- * their branches/worktrees/sessions intact; the wave's other greens stay merged on the base
- * and the campaign parks for a human to resolve the conflict on the base and redrive.
- * `category: "failure"` routes it to the alert channel a red base uses. Pure, so the wording
- * and routing are checkable without a campaign.
- */
-export function conflictParkedNotice(
-  project: string,
-  waveNumber: number,
-  conflictParked: string[],
-  merged: string[],
-  baseBranch: string,
-): Notice {
-  return notice({
-    emoji: "🅿️",
-    project,
-    state: "PARKED",
-    context: `wave ${waveNumber}`,
-    signal: `Merge conflict on ${conflictParked.map((q) => `#${q}`).join(", ")} — greens (${merged.join(", ") || "none"}) kept on ${baseBranch}, campaign paused.`,
-    recover: `${PARK_REASON_FACTS.conflict.issueMove} (or \`prune <issue>\`)`,
-    category: "failure",
-    event: "campaign-parked",
-  });
-}
-
-/**
- * The operator-facing notice a member park enqueues when it holds the wave (design §5 step 5).
- * One or more members parked awaiting a human (a question or a stall); the base gated green, so
- * the wave's greens stay merged and the campaign parks until the members are answered. The move
- * is to answer — a reply to the member's own question message, or `vetinari answer`, which
- * redrives on its own — or to prune the member and redrive. `category: "failure"` routes it to
- * the alert channel every campaign park uses. Pure, so the wording and routing are checkable
- * without a campaign.
- */
-export function memberParkedNotice(project: string, waveNumber: number, parked: string[], merged: string[], baseBranch: string): Notice {
-  return notice({
-    emoji: "🅿️",
-    project,
-    state: "PARKED",
-    context: `wave ${waveNumber}`,
-    signal: `${parked.map((p) => `#${p}`).join(", ")} awaiting a human — greens (${merged.join(", ") || "none"}) kept on ${baseBranch}, campaign paused.`,
-    recover:
-      "reply to the member's question message or `vetinari answer <issue> <text>` (an answer redrives), or `prune <issue>` then `vetinari redrive`",
-    category: "failure",
-    event: "campaign-parked",
-  });
-}
-
-/**
- * The operator-facing notice a member park enqueues when the wave's reason is `stopped` (#441): a held
- * member's run was signalled while the campaign itself was not halting (its container killed outside
- * vetinari, say). A stopped park is redrive-only — there is no question to answer — and no operator
- * stopped the campaign, so it says neither. Pure, so the wording and routing are checkable without a
- * campaign.
- */
-export function memberStoppedNotice(project: string, waveNumber: number, parked: string[], merged: string[], baseBranch: string): Notice {
-  return notice({
-    emoji: "🅿️",
-    project,
-    state: "PARKED",
-    context: `wave ${waveNumber}`,
-    signal: `${parked.map((p) => `#${p}`).join(", ")} stopped mid-run — greens (${merged.join(", ") || "none"}) kept on ${baseBranch}, campaign paused.`,
-    recover: "`vetinari redrive` (or `prune <issue>`)",
-    category: "failure",
-    event: "campaign-parked",
-  });
-}
-
-/**
- * The operator-facing notice a member park enqueues when the wave's reason is `outdated-agent` (#444):
- * the agent CLI is too old for the model, so no member can run until it is updated. Redrive-only
- * — the per-issue records are never announced, so this is the announcement. Pure.
- */
-export function memberOutdatedAgentNotice(
-  project: string,
-  waveNumber: number,
-  parked: string[],
-  merged: string[],
-  baseBranch: string,
-): Notice {
-  return notice({
-    emoji: "🅿️",
-    project,
-    state: "PARKED",
-    context: `wave ${waveNumber}`,
-    signal: `${parked.map((p) => `#${p}`).join(", ")}: the agent CLI is too old for the model — greens (${merged.join(", ") || "none"}) kept on ${baseBranch}, campaign paused.`,
-    recover: PARK_REASON_FACTS["outdated-agent"].issueMove,
-    category: "failure",
-    event: "campaign-parked",
-  });
-}
-
-/**
- * The wave-level reason a `campaign-parked` carries when a member holds the wave (design §2.1
- * rule 2 — written, never inferred): a held member's own `question`/`stalled` reason wins over a
- * conflict (an answerable hold is the more actionable one to surface), else `conflict` for a
- * conflict-only hold. Reads the reason off the on-disk parked records; a member with no record
- * (a stub, or a race) defaults to `question`, the answerable hold. Pure over the record set.
- * An `outdated-agent` member outranks them all (#444): no member can run until the image is
- * rebuilt, so answering a question first would only park again.
- */
-export function waveParkReason(
-  parkedTasks: string[],
-  conflictParked: string[],
-  records: { taskId: string; reason: ParkReason }[],
-): ParkReason {
-  if (parkedTasks.some((t) => records.find((r) => normalize(r.taskId) === normalize(t))?.reason === "outdated-agent"))
-    return "outdated-agent";
-  for (const t of parkedTasks) {
-    const rec = records.find((r) => normalize(r.taskId) === normalize(t));
-    if (rec?.reason === "stalled") return "stalled";
-    if (rec?.reason === "question") return "question";
-  }
-  // No answerable (question/stalled) member held the wave. A `stopped` member — a signalled run —
-  // gives the wave reason `stopped`: redrive-only, so the wave surfaces that rather than a reply.
-  for (const t of parkedTasks) {
-    if (records.find((r) => normalize(r.taskId) === normalize(t))?.reason === "stopped") return "stopped";
-  }
-  if (parkedTasks.length) return "question";
-  return "conflict";
-}
-
-/**
  * The notice `campaign --auto-prune` enqueues when it prunes a stranded conflict's
  * dependents and runs on (ADR 0013). Informational — the campaign continued — so it
  * rides the `progress` channel, naming each conflict-parked issue and the dependents its
@@ -1288,15 +1070,17 @@ async function runCampaignWave(c: CampaignRunContext, reduced: ReducedCampaign):
   // — once whatever was running has finished (#403). The last wave's close already broke out above
   // to `campaign-done`. Merged is empty: this wave never started, and the earlier ones closed.
   if (s.stop) {
-    cfg.log.log("campaign-parked", {
+    const operatorStop = { signal: s.stop.signal, beforeWave: true };
+    const end = decideWaveEnd({
       index,
-      reason: "stopped",
-      detail: `stopped by an operator (${s.stop.signal}) before wave ${index + 1}`,
+      tasks: [],
+      outcomes: {},
+      integration: { merged: [], conflictParked: [] },
+      records: [],
+      operatorStop,
+      stranded: [],
     });
-    enqueueOutbound(cfg, campaignStoppedNotice(cfg.project, index + 1, [], cfg.baseBranch));
-    reporter.line(formatStop({ kind: "stopped", index, total, merged: [] }));
-    reportBaseGates(cfg, reporter);
-    return "parked";
+    return announceCampaignWaveEnd(c, end, total);
   }
   const waveEvent: Omit<WaveStartEvent, "ts" | "event"> = { index, tasks };
   cfg.log.log("wave-start", waveEvent);
@@ -1601,8 +1385,17 @@ async function readmitLateAnswers(c: CampaignRunContext, tasks: string[]): Promi
 }
 
 /**
- * Resolve, in the exact §5 step 5 order: failed → red base → any parked member → wave-done.
- * Returns the campaign's outcome when the wave stops it, `undefined` when the wave closed.
+ * Resolve the wave in the exact §5 step 5 order — failed → red base → operator stop → any parked
+ * member → wave-done (`decideWaveEnd`) — then announce how it ended. Returns the campaign's outcome
+ * when the wave stops it, `undefined` when the wave closed.
+ *
+ * Failure outranks everything (§2.4, ADR 0019): its greens were still integrated and its branch and
+ * worktree are kept for a fix-forward or prune. A red merged base (§2.3) leaves everything merged and
+ * parks `red-base`, written on the stop marker (§2.1 rule 2) so a redrive re-gates the wave. A `--now`
+ * stop (#403) parks `stopped`, its signalled runs' work kept on their branches. Otherwise any parked
+ * member or conflict-parked green holds the wave — a conflict that strands nothing included (#310) —
+ * and the wave boundary clears NO parked records (design §2.5): each stays answerable until a human
+ * resolves it. Only then do the stranded-dependents check and `--auto-prune` run.
  */
 async function resolveCampaignWave(
   c: CampaignRunContext,
@@ -1611,156 +1404,65 @@ async function resolveCampaignWave(
   integration: CampaignWaveIntegration,
   stoppedNow: boolean,
 ): Promise<CampaignOutcome | undefined> {
-  const { cfg, reporter, s } = c;
+  const { cfg, s } = c;
   const { index } = s;
-  const { merged, parked, conflictParked } = integration;
-
-  // (1) Failure outranks everything (§2.4, ADR 0019). A member the agent could not make green
-  // (its child `run` exited non-zero → `error(n)`) is a terminal failure; its greens were still
-  // integrated (and got the green-path steps above when the base gated green), and the failed
-  // branch/worktree are kept for a fix-forward or prune. The wave holds — no `wave-done`, no
-  // succeeding wave. The per-task `failed` events were logged in `queue`; here the campaign
-  // records the `campaign-failed` stop marker (which `reduceCampaign` reads to hold the wave).
-  const failed = tasks.filter((t) => isFailedOutcome(s.outcomes[t]));
-  if (failed.length) {
-    cfg.log.log("campaign-failed", { index, detail: `${failed.join(", ")} failed` });
-    enqueueOutbound(cfg, campaignFailedNotice(cfg.project, index + 1, merged, failed, cfg.baseBranch));
-    reporter.line(formatStop({ kind: "failed", index, total, failed, merged }));
-    reportSlowGates(cfg, reporter);
-    reportBaseGates(cfg, reporter);
-    return "failed";
-  }
-
-  // (2) A red merged base (§2.3): everything stays merged, the base sits red (never pushed or
-  // built on while paused), and the campaign parks. The wave's reason is `red-base`, written on
-  // the stop marker (§2.1 rule 2), so a redrive re-gates this wave rather than stepping over it.
-  if (parked) {
-    cfg.log.log("campaign-parked", { index, reason: "red-base", detail: parked.detail });
-    enqueueOutbound(cfg, campaignParkedNotice(cfg.project, index + 1, merged, cfg.baseBranch, parked.detail));
-    reporter.line(formatStop({ kind: "red-base", index, total, merged }));
-    reportSlowGates(cfg, reporter);
-    reportBaseGates(cfg, reporter);
-    return "parked";
-  }
-
-  // (2b) A `--now` stop (#403): the runs it signalled parked themselves `stopped` — or, killed
-  // before they could, were parked by `queue` (#464) — keeping their work on their branches.
-  // Failure (1) still outranked it; otherwise the wave parks `stopped`.
-  if (stoppedNow) {
-    const interrupted = tasks.filter((t) => s.outcomes[t] !== "green");
-    cfg.log.log("campaign-parked", {
-      index,
-      reason: "stopped",
-      detail: `stopped by an operator (${s.stop!.signal}) — in flight: ${interrupted.join(", ") || "none"}`,
-    });
-    enqueueOutbound(cfg, campaignStoppedNotice(cfg.project, index + 1, merged, cfg.baseBranch));
-    reporter.line(formatStop({ kind: "stopped", index, total, merged }));
-    reportSlowGates(cfg, reporter);
-    reportBaseGates(cfg, reporter);
-    return "parked";
-  }
-
-  // The base gated green from here. The wave boundary clears NO parked records (design §2.5):
-  // a record is cleared only when its issue goes back to running (a re-admit/redrive run
-  // consuming it) or by an explicit `prune --purge`. A held member's record — a question, a
-  // stall, or a conflict-parked green's conflict — survives the boundary so it stays answerable,
-  // dashboard-visible, and resumable until a human resolves it.
-  const parkedTasks = tasks.filter((t) => s.outcomes[t] === "parked");
-
-  // (3) Any parked member holds the wave (design §5 step 5): a question, a stall, or a merge
-  // conflict (`conflictParked` — a green pulled from integration, its work preserved). A conflict
-  // that strands nothing no longer slips through to `wave-done` (#310, this issue absorbs it);
-  // it is unresolved work awaiting a human, so it parks the campaign like any other park.
-  if (parkedTasks.length || conflictParked.length) return parkHeldCampaignWave(c, total, parkedTasks, merged, conflictParked);
-
-  // (4) Every member merged and the base is green: the wave closes (design §5 step 5). The event
-  // carries `{ index, merged }` only (§2.1) — a wave-done means every member merged, so there is
-  // no held or conflict-parked member to record.
-  const waveDoneEvent: Omit<WaveDoneEvent, "ts" | "event"> = { index, merged };
-  cfg.log.log("wave-done", waveDoneEvent);
-  enqueueOutbound(
-    cfg,
-    notice({
-      emoji: "✅",
-      project: cfg.project,
-      state: "WAVE",
-      context: `${index + 1} merged${named(s.campaignName)}`,
-      signal: merged.join(", ") || "nothing",
-      category: "success",
-      event: "wave-done",
-    }),
-  );
-  reporter.line(formatWaveDone(index, total, { merged }));
-  reportSlowGates(cfg, reporter);
-  reportWaveTimeSplit(cfg, reporter, index, total);
-  return undefined;
+  const { conflictParked } = integration;
+  // The effects (the stranded check, `--auto-prune`) and the parked-record read run only for a wave
+  // nothing failed, reddened or stopped — one that can only close or hold on its members.
+  const held = !tasks.some((t) => isFailedOutcome(s.outcomes[t])) && !integration.parked && !stoppedNow;
+  const heldOnMembers = held && (conflictParked.length > 0 || tasks.some((t) => s.outcomes[t] === "parked"));
+  const end = decideWaveEnd({
+    index,
+    tasks,
+    outcomes: s.outcomes,
+    integration,
+    records: heldOnMembers ? listParked(cfg) : [],
+    operatorStop: stoppedNow ? { signal: s.stop!.signal } : undefined,
+    stranded: held ? await strandConflictDependents(c, total, conflictParked) : [],
+  });
+  return announceCampaignWaveEnd(c, end, total);
 }
 
 /**
- * Step (3): park the campaign on a wave held by a parked member or a conflict-parked green. The
- * stranded-dependents check + `--auto-prune` decide the DEPENDENTS' fate on top of this — never
- * whether the campaign stops.
+ * The effects a held wave's conflict has before the wave end is decided. A merge conflict that
+ * strands dependents in later, unstarted waves is a blast-radius call: `--auto-prune` prunes the
+ * stranded closure (ADR 0005) so a later redrive skips the doomed dependents, and says so; without
+ * it, the stranded impacts are returned for the wave end to name. Either way the conflict holds the
+ * wave — this decides the DEPENDENTS' fate, never whether the campaign stops.
  */
-async function parkHeldCampaignWave(
-  c: CampaignRunContext,
-  total: number,
-  parkedTasks: string[],
-  merged: string[],
-  conflictParked: string[],
-): Promise<CampaignOutcome> {
+async function strandConflictDependents(c: CampaignRunContext, total: number, conflictParked: string[]): Promise<StrandedImpact[]> {
   const { cfg, opts, reporter, s } = c;
-  const { index } = s;
-  const records = listParked(cfg);
-  const reason = waveParkReason(parkedTasks, conflictParked, records);
+  if (!conflictParked.length || !cfg.blockedBy) return [];
+  const plan = reduceCampaign(readEventLog(cfg));
+  const orphaning = (await strandedByConflict(plan, conflictParked, cfg.blockedBy)).filter((i) => i.dropped.length);
+  if (!orphaning.length || !opts.autoPrune) return orphaning;
+  for (const impact of orphaning) cfg.log.log("prune", { target: impact.target, removed: impact.removed, dropped: impact.dropped });
+  enqueueOutbound(cfg, autoPruneNotice(cfg.project, s.index + 1, orphaning));
+  reporter.line(
+    `wave ${s.index + 1}/${total}: auto-pruned ${orphaning.map((i) => `#${i.target}→${i.dropped.map((d) => `#${d}`).join(",")}`).join("; ")}.`,
+  );
+  return [];
+}
 
-  // A merge conflict that strands dependents in later, unstarted waves is a blast-radius call.
-  // `--auto-prune` prunes the stranded closure (ADR 0005) so a later redrive skips the doomed
-  // dependents; without it, the notice names them. Either way the conflict holds the wave.
-  let orphaning: StrandedImpact[] = [];
-  if (conflictParked.length && cfg.blockedBy) {
-    const plan = reduceCampaign(readEventLog(cfg));
-    orphaning = (await strandedByConflict(plan, conflictParked, cfg.blockedBy)).filter((i) => i.dropped.length);
+/**
+ * Announce a decided wave end (`announceWaveEnd`): log its stop marker, send its notice, print its
+ * line, then the information-only reports after it. Returns the campaign's outcome for a stop,
+ * `undefined` for a closed wave.
+ */
+function announceCampaignWaveEnd(c: CampaignRunContext, end: WaveEnd, total: number): CampaignOutcome | undefined {
+  const { cfg, reporter, s } = c;
+  const a = announceWaveEnd(end, { project: cfg.project, baseBranch: cfg.baseBranch, total, campaignName: s.campaignName });
+  if (a.event.name === "wave-done") cfg.log.log("wave-done", a.event.data);
+  else if (a.event.name === "campaign-failed") cfg.log.log("campaign-failed", a.event.data);
+  else cfg.log.log("campaign-parked", a.event.data);
+  enqueueOutbound(cfg, a.notice);
+  reporter.line(a.line);
+  for (const report of a.reports) {
+    if (report === "slow-gates") reportSlowGates(cfg, reporter);
+    else if (report === "base-gates") reportBaseGates(cfg, reporter);
+    else reportWaveTimeSplit(cfg, reporter, end.index, total);
   }
-  const autoPruned = orphaning.length > 0 && !!opts.autoPrune;
-  if (autoPruned) {
-    for (const impact of orphaning) cfg.log.log("prune", { target: impact.target, removed: impact.removed, dropped: impact.dropped });
-    enqueueOutbound(cfg, autoPruneNotice(cfg.project, index + 1, orphaning));
-    reporter.line(
-      `wave ${index + 1}/${total}: auto-pruned ${orphaning.map((i) => `#${i.target}→${i.dropped.map((d) => `#${d}`).join(",")}`).join("; ")}.`,
-    );
-  }
-  const stranded = autoPruned ? [] : orphaning.flatMap((i) => i.dropped);
-
-  // Record the stop marker with the wave's reason (§2.1 rule 2). The notice and terminal line
-  // take the shape of the hold: a stranded conflict, a plain conflict, or a member park.
-  if (reason === "conflict" && stranded.length) {
-    const detail = `stranded conflict: a merge conflict stranded ${stranded.map((d) => `#${d}`).join(", ")} in later waves`;
-    cfg.log.log("campaign-parked", { index, reason, detail });
-    enqueueOutbound(cfg, strandedConflictNotice(cfg.project, index + 1, orphaning, cfg.baseBranch));
-    reporter.line(formatStop({ kind: "stranded-conflict", index, total, stranded, merged }));
-  } else if (reason === "conflict") {
-    const detail = `merge conflict: ${conflictParked.join(", ")} parked, awaiting a human`;
-    cfg.log.log("campaign-parked", { index, reason, detail });
-    enqueueOutbound(cfg, conflictParkedNotice(cfg.project, index + 1, conflictParked, merged, cfg.baseBranch));
-    reporter.line(formatStop({ kind: "conflict", index, total, conflicted: conflictParked, merged }));
-  } else {
-    const detail = `parked, awaiting a human: ${parkedTasks.join(", ")}`;
-    cfg.log.log("campaign-parked", { index, reason, detail });
-    if (reason === "stopped") {
-      enqueueOutbound(cfg, memberStoppedNotice(cfg.project, index + 1, parkedTasks, merged, cfg.baseBranch));
-      reporter.line(formatStop({ kind: "member-stopped", index, total, parked: parkedTasks, merged }));
-    } else if (reason === "outdated-agent") {
-      const outdated = parkedTasks.filter((t) => records.find((r) => normalize(r.taskId) === normalize(t))?.reason === "outdated-agent");
-      enqueueOutbound(cfg, memberOutdatedAgentNotice(cfg.project, index + 1, outdated, merged, cfg.baseBranch));
-      reporter.line(formatStop({ kind: "outdated-agent", index, total, parked: outdated, merged }));
-    } else {
-      enqueueOutbound(cfg, memberParkedNotice(cfg.project, index + 1, parkedTasks, merged, cfg.baseBranch));
-      reporter.line(formatStop({ kind: "issue-parked", index, total, parked: parkedTasks, merged }));
-    }
-  }
-  reportSlowGates(cfg, reporter);
-  reportBaseGates(cfg, reporter);
-  return "parked";
+  return end.status === "completed" ? undefined : end.status;
 }
 
 /** Every wave closed: log and announce the campaign's completion. */

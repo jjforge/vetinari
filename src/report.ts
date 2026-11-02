@@ -12,7 +12,7 @@
  */
 import type { OrchestratorEvent } from "./event-log.ts";
 import type { SlowGates } from "./slow-gates.ts";
-import { PARK_REASON_FACTS } from "./park-reasons.ts";
+import { PARK_REASON_FACTS, recoverySentence } from "./park-reasons.ts";
 import { isFailedOutcome } from "./child-run.ts";
 
 /** How the terminal renders one issue: `#<id>`, plus the resolved title when the run has one. */
@@ -252,66 +252,79 @@ export type Stop =
   | { kind: "stranded-conflict"; index: number; total: number; stranded: string[]; merged: string[] }
   | { kind: "stopped"; index: number; total: number; merged: string[] };
 
-/** The one-line stop reason and, on the next line, the exact command that resumes it. */
+/** The alternative a stop whose held issue can be dropped offers beside its move. */
+const PRUNE_ALTERNATIVE = " (or `vetinari prune <id>`)";
+
+/**
+ * The campaign-level move for a wave held on answerable members (`question`, `stalled`, or a mix).
+ * It stands in for each answerable reason's own move: an answer resumes the campaign by itself
+ * (`answer` redrives), so only the prune needs a redrive after it.
+ */
+const ANSWERABLE_HOLD_MOVE =
+  'answer with `vetinari answer <id> "…"` (the campaign resumes on its own), or `vetinari prune <id>` then `vetinari redrive`';
+
+/**
+ * The recovery a stop asks of the human, as a sentence — the one source the terminal's `recover:`
+ * line and the outbound notice's `Recover:` line both read, so they never drift apart. Each is the
+ * reason's campaign-level move (`PARK_REASON_FACTS`) plus only that stop's genuine extras: the prune
+ * alternative (failed, a held member, a member stopped, red base, conflict) and `--auto-prune` for a
+ * stranded conflict. A failure has no park reason, so its move is its own. Red base names no single
+ * issue, so its prune keeps the `<id>` placeholder.
+ */
+export function stopRecovery(stop: Stop): string {
+  switch (stop.kind) {
+    case "failed":
+      return recoverySentence("fix it forward or `vetinari prune <id>`, then `vetinari redrive`", stop.failed[0]);
+    case "issue-parked":
+      return recoverySentence(ANSWERABLE_HOLD_MOVE, stop.parked[0]);
+    case "member-stopped":
+      return recoverySentence(PARK_REASON_FACTS.stopped.campaignMove + PRUNE_ALTERNATIVE, stop.parked[0]);
+    case "outdated-agent":
+      return recoverySentence(PARK_REASON_FACTS["outdated-agent"].campaignMove, "<id>");
+    case "red-base":
+      return recoverySentence(PARK_REASON_FACTS["red-base"].campaignMove + PRUNE_ALTERNATIVE, "<id>");
+    case "conflict":
+      return recoverySentence(PARK_REASON_FACTS.conflict.campaignMove + PRUNE_ALTERNATIVE, stop.conflicted[0]);
+    case "stranded-conflict":
+      return recoverySentence(PARK_REASON_FACTS.conflict.campaignMove + ", or `vetinari redrive --auto-prune`", "<id>");
+    case "stopped":
+      return recoverySentence(PARK_REASON_FACTS.stopped.campaignMove, "<id>");
+  }
+}
+
+/** The one-line stop reason and, on the next line, the exact recovery ({@link stopRecovery}). */
 export function formatStop(stop: Stop): string {
   const pos = `wave ${stop.index + 1}/${stop.total}`;
+  const tail = keptTail(stop.merged, stop.index, stop.total);
+  const issues = (ids: string[]) => ids.map((id) => `#${id}`).join(", ");
+  let head: string;
   switch (stop.kind) {
-    case "failed": {
-      const tail = keptTail(stop.merged, stop.index, stop.total);
-      return (
-        `✖ campaign failed at ${pos} — ${stop.failed.map((id) => `#${id}`).join(", ")} failed; ${tail}\n` +
-        `recover: fix it forward or \`vetinari prune ${stop.failed[0]}\`, then \`vetinari redrive\``
-      );
-    }
-    case "issue-parked": {
-      const tail = keptTail(stop.merged, stop.index, stop.total);
-      const id = stop.parked[0];
-      return (
-        `🅿 campaign parked at ${pos} — ${stop.parked.map((p) => `#${p}`).join(", ")} awaiting a human; ${tail}\n` +
-        `recover: \`vetinari answer ${id} "…"\` (or resolve) or \`vetinari prune ${id}\`, then \`vetinari redrive\``
-      );
-    }
-    case "member-stopped": {
-      const tail = keptTail(stop.merged, stop.index, stop.total);
-      return (
-        `🅿 campaign parked at ${pos} — ${stop.parked.map((p) => `#${p}`).join(", ")} stopped mid-run (stopped); ${tail}\n` +
-        `recover: \`vetinari redrive\` (or \`vetinari prune ${stop.parked[0]}\`)`
-      );
-    }
-    case "outdated-agent": {
-      const tail = keptTail(stop.merged, stop.index, stop.total);
-      return (
-        `🅿 campaign parked at ${pos} — ${stop.parked.map((p) => `#${p}`).join(", ")}: the agent CLI is too old for the model (outdated-agent); ${tail}\n` +
-        `recover: ${PARK_REASON_FACTS["outdated-agent"].issueMove}`
-      );
-    }
-    case "red-base": {
-      const tail = keptTail(stop.merged, stop.index, stop.total);
-      return (
-        `🅿 campaign parked at ${pos} — merged base is red (red-base); ${tail}\n` +
-        `recover: ${PARK_REASON_FACTS["red-base"].issueMove} — or \`vetinari prune <id>\``
-      );
-    }
-    case "conflict": {
-      const tail = keptTail(stop.merged, stop.index, stop.total);
-      const id = stop.conflicted[0];
-      return (
-        `🅿 campaign parked at ${pos} — merge conflict on ${stop.conflicted.map((c) => `#${c}`).join(", ")} (conflict); ${tail}\n` +
-        `recover: ${PARK_REASON_FACTS.conflict.issueMove} (or \`vetinari prune ${id}\`)`
-      );
-    }
-    case "stranded-conflict": {
-      const tail = keptTail(stop.merged, stop.index, stop.total);
-      return (
-        `🅿 campaign parked at ${pos} — conflict stranded ${stop.stranded.map((id) => `#${id}`).join(", ")} in a later wave; ${tail}\n` +
-        "recover: resolve the conflict then `vetinari redrive`, or `vetinari redrive --auto-prune`"
-      );
-    }
-    case "stopped": {
-      const tail = keptTail(stop.merged, stop.index, stop.total);
-      return `🅿 campaign parked at ${pos} — stopped; ${tail}\nrecover: \`vetinari redrive\``;
-    }
+    case "failed":
+      head = `✖ campaign failed at ${pos} — ${issues(stop.failed)} failed`;
+      break;
+    case "issue-parked":
+      head = `🅿 campaign parked at ${pos} — ${issues(stop.parked)} awaiting a human`;
+      break;
+    case "member-stopped":
+      head = `🅿 campaign parked at ${pos} — ${issues(stop.parked)} stopped mid-run (stopped)`;
+      break;
+    case "outdated-agent":
+      head = `🅿 campaign parked at ${pos} — ${issues(stop.parked)}: the agent CLI is too old for the model (outdated-agent)`;
+      break;
+    case "red-base":
+      head = `🅿 campaign parked at ${pos} — merged base is red (red-base)`;
+      break;
+    case "conflict":
+      head = `🅿 campaign parked at ${pos} — merge conflict on ${issues(stop.conflicted)} (conflict)`;
+      break;
+    case "stranded-conflict":
+      head = `🅿 campaign parked at ${pos} — conflict stranded ${issues(stop.stranded)} in a later wave`;
+      break;
+    case "stopped":
+      head = `🅿 campaign parked at ${pos} — stopped`;
+      break;
   }
+  return `${head}; ${tail}\nrecover: ${stopRecovery(stop)}`;
 }
 
 /**

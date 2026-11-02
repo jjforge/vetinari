@@ -1429,3 +1429,25 @@ test("buildStatus keeps an answered question with no live campaign a question pa
     ["unstarted", undefined],
   ]);
 });
+
+test("buildStatus carries its liveness, the stop marker's detail and a failed issue's cause and full detail (#709)", () => {
+  const events = [
+    event("campaign-start", { waves: [["611", "612"]], slots: 2 }),
+    event("wave-start", { index: 0, tasks: ["611", "612"] }),
+    event("green", { taskId: "611", branch: "agent/611", commits: [] }),
+    event("failed", { taskId: "611", detail: "Updating 1a2b..3c4d\nerror: Your local changes" }),
+    event("green", { taskId: "612", branch: "agent/612", commits: [] }),
+    event("merged", { taskId: "612", branch: "agent/612" }),
+    event("campaign-failed", { index: 0, detail: "611 failed" }),
+  ];
+  const dead = statusOfLog(events, "dead");
+  assert.equal(dead.liveness, "dead");
+  assert.equal(dead.stopDetail, "611 failed");
+  const [failed, merged] = dead.waves[0].issues;
+  assert.equal(failed.cause, "merge");
+  assert.equal(failed.failedDetail, "Updating 1a2b..3c4d\nerror: Your local changes");
+  assert.equal(merged.cause, undefined);
+  assert.equal(merged.failedDetail, undefined);
+  assert.equal(statusOfLog(events, "live").liveness, "live");
+  assert.equal(statusOfLog(events).liveness, "unknown");
+});

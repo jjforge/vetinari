@@ -183,3 +183,24 @@ test("a torn parked record exists for the read, refuses on read, and refuses onl
   const running = readCampaign(resumeWave, [], "live", torn("102"));
   assert.deepEqual(admissionOf(running, "102", resumable), { kind: "fresh" }, "a running member never reads its record");
 });
+
+test("readCampaign carries the latest stop marker's detail and each failed issue's latest `failed` detail (#709)", () => {
+  const events = [
+    event("campaign-start", { waves: [["801"]], slots: 1 }),
+    event("campaign-parked", { index: 0, reason: "stopped", detail: "an earlier campaign's stop" }),
+    event("campaign-start", { waves: [["801", "802"]], slots: 2 }),
+    event("wave-start", { index: 0, tasks: ["801", "802"] }),
+    event("failed", { taskId: "801", detail: "first try" }),
+    event("campaign-parked", { index: 0, reason: "red-base", detail: "base gated red\nsecond line" }),
+    event("failed", { taskId: "801", detail: "Updating 1a2b..3c4d\nerror: Your local changes" }),
+    event("campaign-failed", { index: 0, detail: "801 failed" }),
+    event("campaign-done", { waves: 1 }),
+  ];
+  const read = readCampaign(events, [], "dead");
+  assert.equal(read.stopDetail, "801 failed", "a campaign-done is not a stop marker");
+  assert.equal(read.failedDetails.get("801"), "Updating 1a2b..3c4d\nerror: Your local changes");
+  assert.equal(read.failedDetails.has("802"), false);
+
+  const superseded = readCampaign(events.slice(0, 4), [], "dead");
+  assert.equal(superseded.stopDetail, undefined, "a superseded campaign's stop marker is not this campaign's");
+});

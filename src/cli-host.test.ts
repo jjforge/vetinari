@@ -52,6 +52,10 @@ function makeHostDeps(overrides: Partial<HostDeps> = {}) {
     waitForever: () => Promise.resolve(),
     scanLayout: () => ({}),
     applyLayoutMigration: () => assert.fail("no layout migration in this fake"),
+    homedir: () => "/home/fake",
+    resolvedWrapper: () => "#!/bin/sh\nfake",
+    readExistingWrapper: () => undefined,
+    applyPathInstall: () => assert.fail("no PATH install in this fake"),
     ...overrides,
   };
   return { deps, logged, errored, exitCodes, collectCalls };
@@ -683,4 +687,77 @@ test("migrate with a conflicting destination prints the refused plan, applies no
     "migrate REFUSED — 1 destination(s) already exist:\n  ✗ vetinari/config.mts\nMove or remove them, then re-run. Nothing will be changed until they are gone.",
   ]);
   assert.deepEqual(exitCodes, [4]);
+});
+
+// install: the wrapper goes in `<home>/.local/bin` unless --dir names another directory.
+const installWith = (overrides: Partial<HostDeps> = {}) => {
+  const installed: unknown[] = [];
+  const h = makeHostDeps({
+    homedir: () => "/home/op",
+    env: { PATH: "/usr/bin:/opt/bin", SHELL: "/bin/bash" },
+    resolvedWrapper: () => "#!/bin/sh\nexec fake-vetinari",
+    readExistingWrapper: () => undefined,
+    applyPathInstall: (plan) => void installed.push(plan),
+    ...overrides,
+  });
+  return { ...h, installed };
+};
+
+test("install writes the wrapper into ~/.local/bin and, off PATH, prints the profile line that puts it on", async () => {
+  const read: string[] = [];
+  const { deps, logged, exitCodes, installed } = installWith({ readExistingWrapper: (dir) => (read.push(dir), undefined) });
+  await dispatchHost({ kind: "install", args: [] }, deps);
+  assert.deepEqual(read, ["/home/op/.local/bin"]);
+  assert.deepEqual(installed, [
+    {
+      target: "/home/op/.local/bin/vetinari",
+      content: "#!/bin/sh\nexec fake-vetinari",
+      action: "write",
+      onPath: false,
+      profileLine: 'export PATH="/home/op/.local/bin:$PATH"',
+    },
+  ]);
+  assert.deepEqual(logged, [
+    "vetinari install → /home/op/.local/bin/vetinari\n\n#!/bin/sh\nexec fake-vetinari\n" +
+      "Wrote /home/op/.local/bin/vetinari. Re-run `vetinari install` after moving this checkout — a node upgrade needs no rerun, since the wrapper takes node from PATH.\n\n" +
+      '/home/op/.local/bin is not on your PATH — add this line to your shell profile:\n  export PATH="/home/op/.local/bin:$PATH"',
+  ]);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("install --dir --dry-run plans the wrapper in that directory and writes nothing", async () => {
+  const { deps, logged, exitCodes, installed } = installWith();
+  await dispatchHost({ kind: "install", args: ["--dir", "/opt/bin", "--dry-run"] }, deps);
+  assert.deepEqual(installed, []);
+  assert.deepEqual(logged, ["vetinari install → /opt/bin/vetinari\n\n#!/bin/sh\nexec fake-vetinari\n(dry run — nothing was written)"]);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("install with --dir given no directory rejects with the Refusal and writes nothing", async () => {
+  for (const args of [["--dir"], ["--dir", "--dry-run"]]) {
+    const { deps, logged, installed } = installWith();
+    await assert.rejects(
+      dispatchHost({ kind: "install", args }, deps),
+      (err: unknown) => err instanceof Refusal && err.message === "install --dir needs a directory, e.g. --dir ~/bin",
+      JSON.stringify(args),
+    );
+    assert.deepEqual(installed, []);
+    assert.deepEqual(logged, []);
+  }
+});
+
+test("install over a file it did not write rejects with the Refusal, even on a dry run, and writes nothing", async () => {
+  for (const args of [[], ["--dry-run"]]) {
+    const { deps, logged, installed } = installWith({ readExistingWrapper: () => "#!/bin/sh\necho someone else's\n" });
+    await assert.rejects(
+      dispatchHost({ kind: "install", args }, deps),
+      (err: unknown) =>
+        err instanceof Refusal &&
+        err.message ===
+          "/home/op/.local/bin/vetinari already exists and was not written by `vetinari install` — refusing to replace it. Re-run with --force to overwrite it.",
+      JSON.stringify(args),
+    );
+    assert.deepEqual(installed, []);
+    assert.deepEqual(logged, []);
+  }
 });

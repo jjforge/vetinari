@@ -9,6 +9,7 @@
  * `Refusal` that `handleCliError` (`src/refusal.ts`) turns into exit 4.
  */
 import { mkdirSync, watch } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Command } from "./cli-dispatch.ts";
 import { applyCollect, describeFragmentNearMisses, formatMilestoneDate, FRAGMENT_DIR } from "./changelog.ts";
@@ -31,6 +32,14 @@ import {
   writeGatewayUnit,
 } from "./migrate.ts";
 import { serveAllStatus } from "./status.ts";
+import {
+  applyPathInstall,
+  describePathInstall,
+  parsePathInstallArgs,
+  planPathInstall,
+  readExistingWrapper,
+  resolvedWrapper,
+} from "./path-install.ts";
 
 /** The `Command` kinds `dispatchHost` owns; every other kind is a project command for `dispatch`. */
 export type HostCommand =
@@ -103,6 +112,12 @@ export interface HostDeps {
   waitForever: () => Promise<void>;
   scanLayout: typeof scanLayout;
   applyLayoutMigration: typeof applyLayoutMigration;
+  /** The operator's home directory — `install`'s default `--dir` sits under it. */
+  homedir: () => string;
+  /** The wrapper script `install` writes, resolved from how this CLI was launched. */
+  resolvedWrapper: () => string;
+  readExistingWrapper: typeof readExistingWrapper;
+  applyPathInstall: typeof applyPathInstall;
 }
 
 /** The real effects `src/cli.mts` runs a host command with. */
@@ -149,6 +164,10 @@ export function defaultHostDeps(): HostDeps {
     waitForever: () => new Promise<never>(() => {}),
     scanLayout,
     applyLayoutMigration,
+    homedir,
+    resolvedWrapper: () => resolvedWrapper(),
+    readExistingWrapper,
+    applyPathInstall,
   };
 }
 
@@ -169,6 +188,8 @@ export async function dispatchHost(cmd: HostCommand, deps: HostDeps): Promise<vo
       return statusCommand(cmd, deps);
     case "migrate":
       return migrate(cmd, deps);
+    case "install":
+      return install(cmd, deps);
     case "help":
       // Help is not a refusal (ADR: CLI exit codes): usage on stdout, no exit code set.
       deps.log(renderUsage());
@@ -451,4 +472,27 @@ function migrate(cmd: Extract<Command, { kind: "migrate" }>, deps: HostDeps): vo
   if (result.moved.length) did.push(`moved ${result.moved.length} path(s)`);
   if (result.gitignoreUpdated) did.push("updated .gitignore");
   if (did.length) deps.log(`\nMigrated: ${did.join(", ")}.`);
+}
+
+/**
+ * `install` puts this CLI on PATH for every project on the host: a `vetinari` wrapper
+ * script in --dir (default ~/.local/bin) execing PATH's node with this checkout's tsx
+ * loader + cli — gateway install's launch resolution, minus the pinned node. Host-level,
+ * so it works in any directory.
+ */
+function install(cmd: Extract<Command, { kind: "install" }>, deps: HostDeps): void {
+  const args = parsePathInstallArgs(cmd.args, deps.homedir());
+  if ("refusal" in args) throw new Refusal(args.refusal);
+  const { dir, force, dryRun } = args;
+  const plan = planPathInstall({
+    dir,
+    content: deps.resolvedWrapper(),
+    existing: deps.readExistingWrapper(dir),
+    force,
+    env: { PATH: deps.env.PATH, SHELL: deps.env.SHELL },
+  });
+  // A foreign file refuses even on a dry run, as migrate's conflicts do.
+  if (plan.refusal) throw new Refusal(plan.refusal);
+  if (!dryRun) deps.applyPathInstall(plan);
+  deps.log(describePathInstall(plan, { dryRun }));
 }

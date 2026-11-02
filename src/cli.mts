@@ -30,14 +30,6 @@ import { runGraft } from "./graft.ts";
 import { runReplan } from "./replan.ts";
 import { Refusal, handleCliError, nativeWindowsRefusal } from "./refusal.ts";
 import { applyInit, computeInit, describeInit, LOCAL_DIR, offerGithubLabels, scanInit } from "./init.ts";
-import {
-  applyPathInstall,
-  describePathInstall,
-  parsePathInstallArgs,
-  planPathInstall,
-  readExistingWrapper,
-  resolvedWrapper,
-} from "./path-install.ts";
 import { archiveRun, shouldArchiveIdle, shouldArchiveLeftover, sweepOldLogs } from "./archive.ts";
 import { answerParked, enqueueOutbound, hasParked, listParked } from "./state.ts";
 import { readEventLog } from "./event-log.ts";
@@ -203,28 +195,6 @@ if (mode === "init") {
       );
     }
   }
-  process.exit(0);
-}
-
-// `install` puts this CLI on PATH for every project on the host: a `vetinari` wrapper
-// script in --dir (default ~/.local/bin) execing PATH's node with this checkout's tsx
-// loader + cli — gateway install's launch resolution, minus the pinned node. Host-level,
-// so it runs BEFORE the strict config load and works in any directory.
-if (mode === "install") {
-  const args = parsePathInstallArgs(rest, homedir());
-  if ("refusal" in args) throw new Refusal(args.refusal);
-  const { dir, force, dryRun } = args;
-  const plan = planPathInstall({
-    dir,
-    content: resolvedWrapper(),
-    existing: readExistingWrapper(dir),
-    force,
-    env: { PATH: process.env.PATH, SHELL: process.env.SHELL },
-  });
-  // A foreign file refuses even on a dry run, as migrate's conflicts do.
-  if (plan.refusal) throw new Refusal(plan.refusal);
-  if (!dryRun) applyPathInstall(plan);
-  console.log(describePathInstall(plan, { dryRun }));
   process.exit(0);
 }
 

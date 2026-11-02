@@ -172,7 +172,7 @@ culprit is knowable. Fix forward on the base, then [[redrive]].
 
 **crash**:
 The run died with no verdict — an [[issue]] mid-run, or a [[campaign]] that died
-between [[wave]]s with unrun waves left and no stop recorded. [[redrive]] to
+between [[wave]]s (or before its first) with unrun waves left and no stop recorded. [[redrive]] to
 continue.
 _Avoid_: interrupted.
 

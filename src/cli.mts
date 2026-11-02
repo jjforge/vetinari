@@ -10,14 +10,12 @@ import {
   refuseVetinariSecretsInEnv,
   repoForProject,
   resolveAgentSelection,
-  resolveConfigPath,
   resolveProjectRoot,
   type ResolvedConfig,
 } from "./config.ts";
 import { dispatch, parseArgs, type AgentOverride } from "./cli-dispatch.ts";
 import { defaultHostDeps, dispatchHost, isHostCommand } from "./cli-host.ts";
 import { decodeChildStart, isCampaignChildRun, readAgentOverride, stampAgentOverride } from "./child-run.ts";
-import { describeFragmentNearMisses, FRAGMENT_DIR } from "./changelog.ts";
 import { hostLogger } from "./log.ts";
 import { runLoop } from "./loop.ts";
 import { readMountParentOwners } from "./sandbox.ts";
@@ -25,16 +23,7 @@ import { baseline, build, campaign, readImageFreshness, requireTelegram, tgTest 
 import { runTgConnect } from "./tg-connect.ts";
 import { tgSend } from "./telegram.ts";
 import { gh } from "./github.ts";
-import {
-  applyTidy,
-  computeTidy,
-  describeRegistryDedup,
-  describeTidy,
-  findMergeCommit,
-  scanTidy,
-  tidyIsEmpty,
-  type TidyTarget,
-} from "./merge.ts";
+import { findMergeCommit } from "./merge.ts";
 import { gateway } from "./gateway.ts";
 import { defaultGatewayServiceIO, gatewayServiceUnsupported, isGatewayServiceVerb, runGatewayService } from "./gateway-service.ts";
 import { runPrune } from "./prune.ts";
@@ -64,14 +53,7 @@ import { archiveRun, shouldArchiveIdle, shouldArchiveLeftover, sweepOldLogs } fr
 import { answerParked, enqueueOutbound, hasParked, listParked } from "./state.ts";
 import { readEventLog } from "./event-log.ts";
 import { readSlowGateLogs } from "./slow-gates.ts";
-import {
-  autoRegister,
-  computeRegistryDedup,
-  credentialsExposureWarning,
-  gatewayConfigDir,
-  listProjects,
-  removePointer,
-} from "./registry.ts";
+import { autoRegister, credentialsExposureWarning, gatewayConfigDir } from "./registry.ts";
 import { liveCampaignPid, projectHasLiveCampaign, resolveHostCeiling, type HostCeiling } from "./lease.ts";
 import { containerShareWeight } from "./config.ts";
 import { serveAllStatus } from "./status.ts";
@@ -344,78 +326,8 @@ if (mode === "status") {
   await new Promise<never>(() => {});
 }
 
-// tidy reconciles drift a human-in-the-loop resolution leaks (ADR 0013). It reads
-// each project's git + parked records + event log and, by default, only PRINTS the
-// plan. `--all` sweeps the whole host registry, so — like status/gateway — it runs
-// BEFORE the strict cwd config load (no project config in cwd is fine for --all).
-if (mode === "tidy") {
-  const apply = rest.includes("--apply");
-  const all = rest.includes("--all");
-
-  // A TidyTarget carries the absolute paths git + the fragment/parked scans read,
-  // resolved against the project's own root (cwd for one project, the registered
-  // root under --all) so a config's relative stateDir lands in the right place.
-  const targetFor = (c: ResolvedConfig, root: string): TidyTarget => ({
-    project: c.project,
-    root,
-    baseBranch: c.baseBranch,
-    branchPrefix: c.branchPrefix,
-    parkedDir: resolve(root, c.parkedDir),
-    stateDir: resolve(root, c.stateDir),
-    logFile: resolve(root, c.logFile),
-    fragmentsDir: resolve(root, FRAGMENT_DIR),
-    changelogPath: resolve(root, "CHANGELOG.md"),
-  });
-
-  const targets: TidyTarget[] = [];
-  if (all) {
-    const pointers = listProjects(gatewayConfigDir());
-    // Registry dedup is a whole-host-registry concern (issue #164): drop provably-dead
-    // duplicate-`projectRoot` pointers, then don't also per-project-tidy a pointer we're
-    // deregistering as a duplicate (its canonical twin covers that same repo).
-    const registryDrops = computeRegistryDedup(pointers);
-    if (registryDrops.length) {
-      console.log(describeRegistryDedup(registryDrops));
-      if (apply) for (const d of registryDrops) removePointer(gatewayConfigDir(), d.drop);
-    }
-    const dropped = new Set(registryDrops.map((d) => d.drop));
-    for (const p of pointers) {
-      if (dropped.has(p.project)) continue;
-      const resolved = resolveConfigPath(p.projectRoot);
-      if (!resolved) {
-        console.warn(`tidy --all: skipping ${p.project} — no vetinari config under ${p.projectRoot}`);
-        continue;
-      }
-      targets.push(targetFor(await loadConfig(resolved.path), p.projectRoot));
-    }
-    if (!targets.length && !registryDrops.length) {
-      console.log("tidy --all: no registered projects to reconcile.");
-      process.exit(0);
-    }
-  } else {
-    const resolved = resolveConfigPath(process.cwd());
-    if (!resolved)
-      throw new Refusal(
-        "tidy needs a vetinari project — run it from a project root, or use `tidy --all` to sweep every registered project.",
-      );
-    targets.push(targetFor(await loadConfig(resolved.path), process.cwd()));
-  }
-
-  for (const target of targets) {
-    const plan = computeTidy(scanTidy(target));
-    console.log(describeTidy(target.project, plan));
-    if (apply && !tidyIsEmpty(plan)) {
-      const nearMisses = applyTidy(target, plan);
-      console.log(plan.fold.length ? "  → applied — review the CHANGELOG.md fold and commit it." : "  → applied.");
-      if (nearMisses.length) console.log(`  ${describeFragmentNearMisses(nearMisses)}`);
-    }
-  }
-  if (!apply) console.log("\n(dry run — nothing changed; pass --apply to act)");
-  process.exit(0);
-}
-
-// The host commands routed through `parseArgs` (changelog, registry, host, help and a
-// bare `vetinari`) run here, still before the config load, so they work outside a project;
+// The host commands routed through `parseArgs` (changelog, registry, host, tidy, help and
+// a bare `vetinari`) run here, still before the config load, so they work outside a project;
 // the process exits with the code the handler set once it resolves (`host log --tail`
 // never resolves — it follows until interrupted). An unknown mode is a project command:
 // it reaches `dispatch`'s usage refusal after the config load, as before.

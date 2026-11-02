@@ -7,6 +7,8 @@ import { parseArgs } from "./cli-dispatch.ts";
 import { renderUsage } from "./help.ts";
 import type { OrchestratorEvent } from "./event-log.ts";
 import { Refusal } from "./refusal.ts";
+import { computeTidy, type TidySnapshot, type TidyTarget } from "./merge.ts";
+import type { ResolvedConfig } from "./config.ts";
 
 type Collected = ReturnType<HostDeps["applyCollect"]>;
 
@@ -30,6 +32,13 @@ function makeHostDeps(overrides: Partial<HostDeps> = {}) {
     readHostLog: () => [],
     readHostLogLines: () => [],
     watchHostLog: () => Promise.resolve(),
+    listProjects: () => [],
+    computeRegistryDedup: () => [],
+    resolveConfigPath: () => undefined,
+    loadConfig: () => Promise.reject(new Error("no config in this fake")),
+    scanTidy: () => ({ branches: [], fragments: [], parked: [], conflictParked: [], campaignParked: [] }),
+    computeTidy,
+    applyTidy: () => [],
     ...overrides,
   };
   return { deps, logged, errored, exitCodes, collectCalls };
@@ -288,11 +297,175 @@ test("a bare `vetinari` (no mode) prints the usage on stderr and exits 4", async
 });
 
 test("help, a missing mode and the moved host commands run before the config load; an unknown mode does not", () => {
-  for (const argv of [["--help"], ["-h"], ["help"], [], ["changelog", "collect"], ["registry", "remove", "x"], ["host", "log"]]) {
+  for (const argv of [
+    ["--help"],
+    ["-h"],
+    ["help"],
+    [],
+    ["changelog", "collect"],
+    ["registry", "remove", "x"],
+    ["host", "log"],
+    ["tidy", "--all"],
+  ]) {
     assert.equal(isHostCommand(parseArgs(argv)), true, argv.join(" "));
   }
   // An unknown mode keeps today's path: the config load, then `dispatch`'s usage refusal.
   for (const argv of [["wat"], ["build"], ["campaign", "1"]]) {
     assert.equal(isHostCommand(parseArgs(argv)), false, argv.join(" "));
   }
+});
+
+// tidy: a project whose config lives at `<root>/vetinari.config.ts`, named for its root's
+// last segment, with a relative stateDir/parkedDir/logFile the target resolves under it.
+const tidyConfigAt = (root: string) => ({ path: `${root}/vetinari.config.ts` });
+const tidyConfig = (path: string) =>
+  ({
+    project: path.split("/").at(-2),
+    baseBranch: "main",
+    branchPrefix: "agent/",
+    parkedDir: ".vetinari.local/parked",
+    stateDir: ".vetinari.local",
+    logFile: ".vetinari.local/events.jsonl",
+  }) as ResolvedConfig;
+// One merged branch (agent/7) carrying its fragment: fold #7 and delete agent/7.
+const mergedSevenSnapshot: TidySnapshot = {
+  branches: [{ id: "7", reachable: true }],
+  fragments: ["7"],
+  parked: [],
+  conflictParked: [],
+  campaignParked: [],
+};
+const mergedSevenReport = "tidy repo:\n  fold changelog fragments: #7\n  delete merged branches (+ prune worktrees): agent/7";
+const DRY_RUN_NOTE = "\n(dry run — nothing changed; pass --apply to act)";
+
+test("tidy on the current project prints its plan and the dry-run note, scanning cwd's paths and applying nothing", async () => {
+  const scanned: TidyTarget[] = [];
+  const applied: TidyTarget[] = [];
+  const { deps, logged, errored, exitCodes } = makeHostDeps({
+    resolveConfigPath: (dir) => (dir === "/repo" ? tidyConfigAt(dir) : undefined),
+    loadConfig: (path) => Promise.resolve(tidyConfig(path!)),
+    scanTidy: (t) => (scanned.push(t), mergedSevenSnapshot),
+    applyTidy: (t) => (applied.push(t), []),
+  });
+  await dispatchHost({ kind: "tidy", apply: false, all: false }, deps);
+  assert.deepEqual(scanned, [
+    {
+      project: "repo",
+      root: "/repo",
+      baseBranch: "main",
+      branchPrefix: "agent/",
+      parkedDir: "/repo/.vetinari.local/parked",
+      stateDir: "/repo/.vetinari.local",
+      logFile: "/repo/.vetinari.local/events.jsonl",
+      fragmentsDir: "/repo/changelog.d",
+      changelogPath: "/repo/CHANGELOG.md",
+    },
+  ]);
+  assert.deepEqual(applied, []);
+  assert.deepEqual(logged, [mergedSevenReport, DRY_RUN_NOTE]);
+  assert.deepEqual(errored, []);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("tidy --apply applies a non-empty plan, says to review the fold, names a near-miss, and drops the dry-run note", async () => {
+  const applied: { target: TidyTarget; fold: string[] }[] = [];
+  const { deps, logged, errored, exitCodes } = makeHostDeps({
+    resolveConfigPath: (dir) => tidyConfigAt(dir),
+    loadConfig: (path) => Promise.resolve(tidyConfig(path!)),
+    scanTidy: () => mergedSevenSnapshot,
+    applyTidy: (target, plan) => (applied.push({ target, fold: plan.fold }), [{ name: "8.md", reason: "bullets but no section: header" }]),
+  });
+  await dispatchHost({ kind: "tidy", apply: true, all: false }, deps);
+  assert.deepEqual(
+    applied.map((a) => [a.target.root, a.fold]),
+    [["/repo", ["7"]]],
+  );
+  assert.deepEqual(logged, [
+    mergedSevenReport,
+    "  → applied — review the CHANGELOG.md fold and commit it.",
+    "  changelog.d: left in place, not folded — 8.md (bullets but no section: header)",
+  ]);
+  assert.deepEqual(errored, []);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("tidy --apply on a project with nothing to reconcile applies nothing", async () => {
+  let applies = 0;
+  const { deps, logged, exitCodes } = makeHostDeps({
+    resolveConfigPath: (dir) => tidyConfigAt(dir),
+    loadConfig: (path) => Promise.resolve(tidyConfig(path!)),
+    applyTidy: () => (applies++, []),
+  });
+  await dispatchHost({ kind: "tidy", apply: true, all: false }, deps);
+  assert.equal(applies, 0);
+  assert.deepEqual(logged, ["tidy repo: nothing to reconcile"]);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("tidy outside a vetinari project rejects with the Refusal pointing at `tidy --all`", async () => {
+  const { deps, logged } = makeHostDeps();
+  await assert.rejects(
+    dispatchHost({ kind: "tidy", apply: false, all: false }, deps),
+    (e: unknown) =>
+      e instanceof Refusal &&
+      e.message === "tidy needs a vetinari project — run it from a project root, or use `tidy --all` to sweep every registered project.",
+  );
+  assert.deepEqual(logged, []);
+});
+
+const tidyPointer = (project: string, projectRoot: string) => ({ project, projectRoot, baseLocation: `${projectRoot}/.vetinari.local` });
+
+test("tidy --all tidies every registered project under its own root, warning on stderr and skipping one with no config", async () => {
+  const listedFrom: string[] = [];
+  const scanned: string[] = [];
+  const { deps, logged, errored, exitCodes } = makeHostDeps({
+    listProjects: (dir) => (listedFrom.push(dir), [tidyPointer("alpha", "/src/alpha"), tidyPointer("ghost", "/src/ghost")]),
+    resolveConfigPath: (dir) => (dir === "/src/alpha" ? tidyConfigAt(dir) : undefined),
+    loadConfig: (path) => Promise.resolve(tidyConfig(path!)),
+    scanTidy: (t) => (scanned.push(t.parkedDir), mergedSevenSnapshot),
+  });
+  await dispatchHost({ kind: "tidy", apply: false, all: true }, deps);
+  assert.deepEqual(listedFrom, ["/gateway"]);
+  assert.deepEqual(scanned, ["/src/alpha/.vetinari.local/parked"]);
+  assert.deepEqual(errored, ["tidy --all: skipping ghost — no vetinari config under /src/ghost"]);
+  assert.deepEqual(logged, [mergedSevenReport.replace("tidy repo:", "tidy alpha:"), DRY_RUN_NOTE]);
+  assert.deepEqual(exitCodes, []);
+});
+
+test("tidy --all reports a registry dedup, removes the duplicate pointer only under --apply, and skips tidying it", async () => {
+  const pointers = [tidyPointer("canon", "/src/repo"), tidyPointer("dupe", "/src/repo")];
+  const drop = { drop: "dupe", kept: "canon", projectRoot: "/src/repo" };
+  const dedupReport = "tidy registry:\n  registry: drop duplicate pointer 'dupe' — projectRoot /src/repo also held by 'canon'";
+  const run = async (apply: boolean) => {
+    const removed: [string, string][] = [];
+    const loaded: string[] = [];
+    const h = makeHostDeps({
+      listProjects: () => pointers,
+      computeRegistryDedup: (ps) => (ps === pointers ? [drop] : []),
+      removePointer: (dir, name) => (removed.push([dir, name]), true),
+      resolveConfigPath: (dir) => tidyConfigAt(dir),
+      loadConfig: (path) => (loaded.push(path!), Promise.resolve(tidyConfig(path!))),
+    });
+    await dispatchHost({ kind: "tidy", apply, all: true }, h.deps);
+    return { ...h, removed, loaded };
+  };
+
+  const dry = await run(false);
+  assert.deepEqual(dry.removed, []);
+  assert.deepEqual(dry.loaded, ["/src/repo/vetinari.config.ts"], "only the kept pointer is tidied");
+  assert.deepEqual(dry.logged, [dedupReport, "tidy repo: nothing to reconcile", DRY_RUN_NOTE]);
+  assert.deepEqual(dry.exitCodes, []);
+
+  const applied = await run(true);
+  assert.deepEqual(applied.removed, [["/gateway", "dupe"]]);
+  assert.deepEqual(applied.logged, [dedupReport, "tidy repo: nothing to reconcile"]);
+  assert.deepEqual(applied.exitCodes, []);
+});
+
+test("tidy --all with no registered projects says there is nothing to reconcile and exits clean", async () => {
+  const { deps, logged, errored, exitCodes } = makeHostDeps();
+  await dispatchHost({ kind: "tidy", apply: false, all: true }, deps);
+  assert.deepEqual(logged, ["tidy --all: no registered projects to reconcile."]);
+  assert.deepEqual(errored, []);
+  assert.deepEqual(exitCodes, []);
 });

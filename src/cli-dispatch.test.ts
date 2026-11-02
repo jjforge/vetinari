@@ -208,10 +208,16 @@ test("parseArgs maps `host` without `log` to a host command missing its subcomma
   assert.deepEqual(parseArgs(["host", "tail"]), { kind: "host", log: false, limit: undefined, follow: false, json: false });
 });
 
+test("parseArgs reads tidy's --apply and --all, each off by default", () => {
+  assert.deepEqual(parseArgs(["tidy"]), { kind: "tidy", apply: false, all: false });
+  assert.deepEqual(parseArgs(["tidy", "--apply"]), { kind: "tidy", apply: true, all: false });
+  assert.deepEqual(parseArgs(["tidy", "--all", "--apply"]), { kind: "tidy", apply: true, all: true });
+});
+
 // The host commands `src/cli.mts` still routes inline, ahead of `parseArgs` — matched on
 // a command's first word (so `gateway install` is covered by `gateway`). Each ticket that
 // moves one into `dispatchHost` removes its name; the last one deletes the list.
-const STILL_INLINE = ["statusline", "init", "migrate", "install", "gateway", "status", "tidy"];
+const STILL_INLINE = ["statusline", "init", "migrate", "install", "gateway", "status"];
 
 test("every MODES signature parses to a command — none falls through to the unknown-mode usage", () => {
   for (const { signature } of MODES) {

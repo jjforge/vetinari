@@ -86,18 +86,33 @@ test("formatResumeNothing reports an already-merged campaign", () => {
 
 // --- formatStop: the one-line stop reason and the exact recovery command -------
 
-test("a failed stop names the failure and the redrive/prune recovery", () => {
+test("a failed stop names each failed issue's cause and gives it that cause's move", () => {
   const out = formatStop({
     kind: "failed",
     index: 0,
     total: 2,
-    failed: ["101"],
+    failed: [{ taskId: "101", cause: "run" }],
     merged: ["102"],
   });
   assert.equal(
     out,
-    "✖ campaign failed at wave 1/2 — #101 failed; merged #102 kept, 1 wave not started\n" +
-      "recover: Fix it forward or `vetinari prune 101`, then `vetinari redrive`.",
+    "✖ campaign failed at wave 1/2 — #101 (run) failed; merged #102 kept, 1 wave not started\n" +
+      "recover: #101 (run): Read the run log, then `vetinari prune 101` or `vetinari redrive --override`.",
+  );
+});
+
+test("a merge failure's recovery is a plain redrive once the checkout is fixed", () => {
+  const out = formatStop({
+    kind: "failed",
+    index: 0,
+    total: 1,
+    failed: [{ taskId: "101", cause: "merge", detail: "error: dirty" }],
+    merged: [],
+  });
+  assert.equal(
+    out,
+    "✖ campaign failed at wave 1/1 — #101 (merge) failed; merged nothing kept\n" +
+      "recover: #101 (merge): Fix the checkout, then `vetinari redrive`.",
   );
 });
 

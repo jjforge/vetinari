@@ -32,7 +32,7 @@ import { Refusal } from "./refusal.ts";
 import { gitRead } from "./git-read.ts";
 import { tgSend, tgWaitReply, type TgConn } from "./telegram.ts";
 import { hostSecretsPath, tgConnForBaseLocation } from "./registry.ts";
-import { issueNameFromTask, readEventLog, reduceCampaign, type ReducedCampaign } from "./status.ts";
+import { issueLifecycle, issueNameFromTask, readEventLog, reduceCampaign, type ReducedCampaign } from "./status.ts";
 import {
   campaignBaseGates,
   formatCampaignBaseGates,
@@ -49,7 +49,7 @@ import {
   waveTimeSplit,
 } from "./report.ts";
 import { acquireSlot, deregisterProject, registerProject, releaseSlot, type HostCeiling } from "./lease.ts";
-import { announceWaveEnd, decideWaveEnd, describeConflictImpacts, type WaveEnd } from "./wave-end.ts";
+import { announceWaveEnd, decideWaveEnd, describeConflictImpacts, type WaveEnd, type WaveEndInput } from "./wave-end.ts";
 import { createCampaignStop, type CampaignStop, type StopSignal } from "./campaign-stop.ts";
 
 export { waveParkReason } from "./wave-end.ts";
@@ -982,6 +982,7 @@ async function runCampaignWave(c: CampaignRunContext, reduced: ReducedCampaign):
       records: [],
       operatorStop,
       stranded: [],
+      failures: {},
     });
     return announceCampaignWaveEnd(c, end, total);
   }
@@ -1174,7 +1175,8 @@ async function resolveCampaignWave(
   const { conflictParked } = integration;
   // The effects (the stranded check, `--auto-prune`) and the parked-record read run only for a wave
   // nothing failed, reddened or stopped — one that can only close or hold on its members.
-  const held = !tasks.some((t) => isFailedOutcome(s.outcomes[t])) && !integration.parked && !stoppedNow;
+  const failedTasks = tasks.filter((t) => isFailedOutcome(s.outcomes[t]));
+  const held = !failedTasks.length && !integration.parked && !stoppedNow;
   const heldOnMembers = held && (conflictParked.length > 0 || tasks.some((t) => s.outcomes[t] === "parked"));
   const end = decideWaveEnd({
     index,
@@ -1184,8 +1186,26 @@ async function resolveCampaignWave(
     records: heldOnMembers ? listParked(cfg) : [],
     operatorStop: stoppedNow ? { signal: stop.stopSignal()! } : undefined,
     stranded: held ? await strandConflictDependents(c, total, conflictParked) : [],
+    failures: failedTasks.length ? waveFailuresFromLog(cfg, failedTasks) : {},
   });
   return announceCampaignWaveEnd(c, end, total);
+}
+
+/**
+ * Each failed member's failure cause and reason, read off the event log: the cause from the fold
+ * (`issueLifecycle`), the detail from the member's latest `failed` event — the fold keeps only its
+ * one-line summary, and the wave end needs the full output to pick the line worth showing.
+ */
+function waveFailuresFromLog(cfg: ResolvedConfig, failedTasks: string[]): WaveEndInput["failures"] {
+  const events = readEventLog(cfg);
+  const reduced = reduceCampaign(events);
+  const failures: WaveEndInput["failures"] = {};
+  for (const taskId of failedTasks) {
+    const latest = events.findLast((e) => e.event === "failed" && normalize(e.taskId) === normalize(taskId));
+    const detail = latest?.event === "failed" ? latest.detail : undefined;
+    failures[taskId] = { cause: issueLifecycle(reduced, taskId).cause ?? "run", ...(detail ? { detail } : {}) };
+  }
+  return failures;
 }
 
 /**

@@ -10,6 +10,7 @@ const input = (over: Partial<WaveEndInput> = {}): WaveEndInput => ({
   integration: { merged: ["101", "102", "103"], conflictParked: [] },
   records: [],
   stranded: [],
+  failures: {},
   ...over,
 });
 
@@ -29,7 +30,7 @@ test("a failed member beside a red base reads failed — failure outranks every 
     }),
   );
   assert.equal(end.status, "failed");
-  assert.deepEqual(end.failed, ["102"]);
+  assert.deepEqual(end.failed, [{ taskId: "102", cause: "run" }]);
   assert.deepEqual(end.merged, ["101", "103"]);
 });
 
@@ -158,19 +159,28 @@ test("a completed wave logs `wave-done`, sends the success notice, and prints th
   assert.deepEqual(a.reports, ["slow-gates", "time-split"]);
 });
 
-test("a failed wave logs `campaign-failed` and both surfaces recover by fix-forward or prune, then redrive", () => {
-  const a = announceWaveEnd({ ...facts, failed: ["102", "103"], status: "failed" }, ctx);
+test("a failed wave logs `campaign-failed` and both surfaces give each failed issue its cause's move", () => {
+  const failed = [
+    { taskId: "102", cause: "run" as const, detail: "error(1)" },
+    { taskId: "103", cause: "merge" as const },
+  ];
+  const a = announceWaveEnd({ ...facts, failed, status: "failed" }, ctx);
   assert.deepEqual(a.event, { name: "campaign-failed", data: { index: 1, detail: "102, 103 failed" } });
-  const recover = "Fix it forward or `vetinari prune 102`, then `vetinari redrive`.";
+  const recover =
+    "#102 (run): Read the run log, then `vetinari prune 102` or `vetinari redrive --override`. " +
+    "#103 (merge): Fix the checkout, then `vetinari redrive`.";
   assert.deepEqual(a.notice, {
     category: "failure",
     event: "campaign-failed",
     text:
       "❌ acme · FAILED · wave 2\n" +
       "102, 103 failed — greens (101) kept merged on main, campaign stopped. The failed branch/worktree are kept.\n" +
-      `Recover: ${recover}`,
+      `Recover: ${recover}\n\n#102 (run): error(1)\n#103 (merge)`,
   });
-  assert.equal(a.line, `✖ campaign failed at wave 2/3 — #102, #103 failed; merged #101 kept, 1 wave not started\nrecover: ${recover}`);
+  assert.equal(
+    a.line,
+    `✖ campaign failed at wave 2/3 — #102 (run), #103 (merge) failed; merged #101 kept, 1 wave not started\nrecover: ${recover}`,
+  );
   assert.deepEqual(a.reports, ["slow-gates", "base-gates"]);
 });
 
@@ -328,7 +338,7 @@ test("a stranded conflict names what it strands and offers a redrive after resol
 
 test("every stop's notice and terminal line give the same recovery, and no notice renders a retired word", () => {
   const ends: WaveEnd[] = [
-    { ...facts, failed: ["102"], status: "failed" },
+    { ...facts, failed: [{ taskId: "102", cause: "run" }], status: "failed" },
     { ...facts, redBase: { detail: "red" }, status: "parked", reason: "red-base" },
     { ...facts, operatorStop: { signal: "SIGINT", beforeWave: false, inFlight: [] }, status: "parked", reason: "stopped" },
     { ...facts, held: [{ taskId: "102" }], status: "parked", reason: "question" },
@@ -350,4 +360,23 @@ test("every stop's notice and terminal line give the same recovery, and no notic
     assert.equal(notice, line);
     assert.ok(!/quarantin|wave-park|batch|queue|--resume/i.test(a.notice.text), a.notice.text);
   }
+});
+
+// --- a failed wave names each failure's cause, reason and move ------------------------------------
+
+const MERGE_DETAIL =
+  "Updating 1a2b..3c4d\nerror: Your local changes to the following files would be overwritten by merge:\n\tsrc/a.ts\nAborting";
+
+test("a merge failure's notice says why and both surfaces give the merge move", () => {
+  const end = decideWaveEnd(
+    input({
+      outcomes: { "101": "green", "102": "error(merge failed)", "103": "green" },
+      integration: { merged: ["101", "103"], conflictParked: [] },
+      failures: { "102": { cause: "merge", detail: MERGE_DETAIL } },
+    }),
+  );
+  const a = announceWaveEnd(end, ctx);
+  assert.match(a.notice.text, /^#102 \(merge\): error: Your local changes to the following files would be overwritten by merge:$/m);
+  for (const recover of recoveries(a)) assert.match(recover ?? "", /#102 \(merge\): Fix the checkout, then `vetinari redrive`\./);
+  assert.match(a.line.split("\n")[0], /#102 \(merge\)/);
 });

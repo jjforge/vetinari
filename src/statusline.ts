@@ -5,7 +5,8 @@ import { gitRead } from "./git-read.ts";
 import { projectHasLiveCampaign } from "./lease.ts";
 import { livenessFromProbe } from "./campaign-read.ts";
 import { gatewayConfigDir } from "./registry.ts";
-import { buildStatus, type CampaignStatus, type IssueStatus, liveWaves } from "./status.ts";
+import { buildStatus, type CampaignStatus, type IssueStatus } from "./status.ts";
+import { campaignRollup } from "./campaign-rollup.ts";
 import { reasonWord } from "./dashboard-visual-state.ts";
 import { composeStatusLine } from "./statusline-install.ts";
 
@@ -50,23 +51,16 @@ export function formatStatusLine(status: CampaignStatus): string {
   const issues = status.waves.flatMap((wave) => wave.issues);
   if (!issues.length) return "🏰 idle";
 
-  // Count each chip by its lifecycle directly (ADR 0019): the two-axis split means the
-  // status is already a clean bucket (a grafted chip reads `unstarted` → ⚪, a conflict/
-  // stalled hold reads `parked` → ⏸); only a `pruned` member, which left the plan, counts
-  // nowhere.
-  const counts = new Map<IssueStatus, number>();
-  for (const issue of issues) {
-    if (issue.membership === "pruned") continue;
-    counts.set(issue.status, (counts.get(issue.status) ?? 0) + 1);
-  }
+  // The roll-up counts each chip by its lifecycle (ADR 0019): a grafted chip reads `unstarted`
+  // → ⚪, a conflict/stalled hold reads `parked` → ⏸; a `pruned` member, which left the plan,
+  // counts nowhere. Its wave in flight is numbered over every display wave, as the dashboard
+  // and event log number it.
+  const { counts, waveInFlight, waveCount } = campaignRollup(status);
 
   const parts: string[] = [];
-  // A pruned wave is out of the plan, so it is never the running one; but the wave is numbered
-  // by its display index over every display wave, as the dashboard and event log number it.
-  const running = liveWaves(status).find((wave) => wave.status === "running");
-  if (running) parts.push(`wave ${running.index + 1}/${status.waves.length}`);
+  if (waveInFlight) parts.push(`wave ${waveInFlight.number}/${waveCount}`);
 
-  const segs = COUNT_EMOJI.filter(([status]) => counts.get(status)).map(([status, emoji]) => `${emoji}${counts.get(status)}`);
+  const segs = COUNT_EMOJI.filter(([status]) => counts[status]).map(([status, emoji]) => `${emoji}${counts[status]}`);
   if (segs.length) parts.push(segs.join(" "));
 
   // Name why work is parked, in the settled reason vocabulary (design §2.3): each held

@@ -8,7 +8,9 @@ import { livenessFromProbe } from "./campaign-read.ts";
 import { readEventLog, type OrchestratorEvent } from "./event-log.ts";
 import { humanizeLogLine, localTime, type HumanizedRow } from "./log-view.ts";
 import { describeEvent, festiveFor, formatFeedEvent, lastEventText, titlesFromLog } from "./dashboard-event-text.ts";
-import { campaignState, reduceCampaign } from "./dashboard-lifecycle.ts";
+import { reduceCampaign } from "./dashboard-lifecycle.ts";
+import { type CampaignState } from "./campaign-fold.ts";
+import { campaignRollup } from "./campaign-rollup.ts";
 import {
   type ArchivedRunState,
   archivedRunMerges,
@@ -18,7 +20,7 @@ import {
   runTokenFor,
   summarizeRun,
 } from "./dashboard-archived-runs.ts";
-import { type CampaignStatus, buildStatus, liveWaves, statusConfigFromPointer } from "./dashboard-status.ts";
+import { type CampaignStatus, buildStatus, statusConfigFromPointer } from "./dashboard-status.ts";
 
 /** One row of the cross-project event feed: which project it came from, when it
  * happened (the event's ISO `ts`), the raw event kind, the repo-prefixed
@@ -184,22 +186,18 @@ export interface LandingView {
 }
 
 /**
- * The card fold (ADR 0019): a project's `RunState` is the pure fold of its campaign
- * (which is itself the fold of its waves), with `completed`/`unstarted`/no-campaign
- * collapsed to `idle`. `failed` outranks `parked` — a broken issue is a louder signal
- * than a held one (the deliberate reversal of the old `parked > failed` order). A
- * counted parked record (`status.parked`, the project page's plan filter — every surviving
- * record when the live log is empty) still forces `parked`, so the card is never `idle`
- * while a question waits (#232, #258, #379). No precedence ladder:
- * the fold is the single derivation, so a card can never disagree with its waves.
+ * The card fold (ADR 0019): a project's `RunState` is its campaign's roll-up with records
+ * ({@link campaignRollup}'s `withRecords` — the fold of its waves, which a counted parked record
+ * turns `parked`, so the card is never `idle` while a question waits, #232, #258, #379), with
+ * `completed`/`unstarted`/no-campaign collapsed to `idle`. `failed` outranks `parked` — a broken
+ * issue is a louder signal than a held one (the deliberate reversal of the old `parked > failed`
+ * order). No precedence ladder: the fold is the single derivation, so a card can never disagree
+ * with its waves.
  */
-export const cardState = (status: CampaignStatus): RunState => {
-  const campaign = campaignState(liveWaves(status).map((wave) => wave.status));
-  if (campaign === "failed") return "failed";
-  if (campaign === "parked" || status.parked.length) return "parked";
-  if (campaign === "running") return "running";
-  return "idle";
-};
+export const cardState = (status: CampaignStatus): RunState => runStateOf(campaignRollup(status).withRecords);
+
+const runStateOf = (campaign: CampaignState): RunState =>
+  campaign === "failed" || campaign === "parked" || campaign === "running" ? campaign : "idle";
 
 /** Same *local* calendar day — the basis for "merged today". The gateway runs in
  * the operator's timezone, so a merge is "today" when its local Y/M/D matches
@@ -250,6 +248,8 @@ const buildProjectCard = (
   // The card heading shows owner/name as captured at registration — no git call on the
   // request path; undefined for a pointer with none (the demo), so the display falls back to the key.
   const repo = pointer.repo;
+  const rollup = campaignRollup(status);
+  const runState = runStateOf(rollup.withRecords);
   // The idle branches count `status.parked` — the project page's own filter
   // (`parkedInCurrentPlan`), so the card and the page never disagree (#379). A park that
   // outlived its run's log (the log archived — a killed process, an out-of-band archive —
@@ -269,7 +269,7 @@ const buildProjectCard = (
     return {
       project: status.project,
       repo,
-      runState: parked.length ? "parked" : "idle",
+      runState,
       campaignName: latest?.name ?? latest?.run,
       wave: null,
       percentMerged: archivedIssues.length ? Math.round((merged / archivedIssues.length) * 100) : 0,
@@ -293,7 +293,7 @@ const buildProjectCard = (
   // live log is left byte-for-byte untouched — this is display-only.
   // The fold reads the live waves only: a pruned wave is out of the plan and its empty fold
   // (`unstarted`) must not keep a finished campaign off this branch.
-  if (campaignState(liveWaves(status).map((wave) => wave.status)) === "completed") {
+  if (rollup.fold === "completed") {
     const { waves, outcomes } = reduceCampaign(events);
     const finishedIssues = waves.flat();
     const merged = finishedIssues.filter((n) => outcomes.get(n) === "completed").length;
@@ -309,7 +309,7 @@ const buildProjectCard = (
     return {
       project: status.project,
       repo,
-      runState: parked.length ? "parked" : "idle",
+      runState,
       campaignName: status.name,
       wave: null,
       percentMerged: finishedIssues.length ? Math.round((merged / finishedIssues.length) * 100) : 0,
@@ -318,33 +318,22 @@ const buildProjectCard = (
       ...(lastRun ? { lastRun } : {}),
     };
   }
-  // The card reflects the live plan, not the display's pruned ghosts: drop pruned
-  // chips (and any wave left wholly pruned) so wave counts and progress match what
-  // is actually still running (ADR 0007/0019's pruned is a membership overlay only).
-  const planWaves = status.waves
-    .map((wave) => ({ ...wave, issues: wave.issues.filter((i) => i.membership !== "pruned") }))
-    .filter((wave) => wave.issues.length);
-  const issues = planWaves.flatMap((wave) => wave.issues);
-  const total = planWaves.length;
-  const closed = planWaves.filter((wave) => wave.status === "completed").length;
-  const runningWave = planWaves.findIndex((wave) => wave.status === "running");
-  const completed = issues.filter((i) => i.status === "completed").length;
+  // The card reflects the live plan, not the display's pruned ghosts: the roll-up's counts and
+  // issue count leave pruned chips out, so progress and the tally match what is actually still
+  // running (ADR 0007/0019's pruned is a membership overlay only). A grafted issue reads
+  // `unstarted` and so counts as queued (#200).
+  const { counts, issueCount } = rollup;
   return {
     project: status.project,
     repo,
-    runState: cardState(status),
+    runState,
     campaignName: status.name,
-    // "N of M": the wave in flight if one is, otherwise how many have closed.
-    wave: { current: runningWave >= 0 ? runningWave + 1 : closed, total },
-    percentMerged: issues.length ? Math.round((completed / issues.length) * 100) : 0,
-    // Count each issue by its lifecycle directly — the two-axis split means a chip's
-    // status is already a clean lifecycle (a grafted issue reads `unstarted` → queued,
-    // #200), with pruned members dropped above (a pruned chip counts in no bucket).
-    tally: {
-      running: issues.filter((i) => i.status === "running").length,
-      parked: issues.filter((i) => i.status === "parked").length,
-      queued: issues.filter((i) => i.status === "unstarted").length,
-    },
+    // "N of M", numbered over every display wave as the project page, the statusline and
+    // `/status` number it (#687): the wave in flight if one is, else the next wave to run, else 0
+    // (a fully pruned plan has nothing left to run).
+    wave: { current: (rollup.waveInFlight ?? rollup.nextToRun)?.number ?? 0, total: rollup.waveCount },
+    percentMerged: issueCount ? Math.round((counts.completed / issueCount) * 100) : 0,
+    tally: { running: counts.running, parked: counts.parked, queued: counts.unstarted },
     lastEvent: lastEventText(events, festive),
   };
 };

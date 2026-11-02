@@ -1,4 +1,5 @@
-import { type CampaignStatus, campaignState, liveWaves, type StatusIssue } from "./dashboard-model.ts";
+import { type CampaignStatus, type StatusIssue } from "./dashboard-model.ts";
+import { campaignRollup } from "./campaign-rollup.ts";
 import type { StructuredGraftClosure } from "./graft.ts";
 import type { GraftRejection } from "./plan.ts";
 import { DASHBOARD_PALETTE_CSS } from "./dashboard-assets.ts";
@@ -60,7 +61,7 @@ export const renderGraftInline = (status: CampaignStatus) =>
  * into, which the graft engine refuses (ADR 0014) — so the affordance renders nothing (#307).
  * The fold reads the live waves only, as the engine's `campaignSettled` does: a pruned wave is
  * out of the plan and never keeps a finished campaign unsettled. */
-const isGraftable = (status: CampaignStatus) => campaignState(liveWaves(status).map((wave) => wave.status)) !== "completed";
+const isGraftable = (status: CampaignStatus) => campaignRollup(status).fold !== "completed";
 
 /**
  * The aggregated site's prune preview: it is a dumb router (ADR 0002) with no

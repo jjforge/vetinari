@@ -84,6 +84,9 @@ export {
   baseBranchForProject,
   stopPending,
 } from "./dashboard-status.ts";
+// Re-exported by name so the campaign's roll-ups — what every summarising surface formats — are
+// reachable beside the status they roll up, here and through `status.ts`'s `export *`.
+export { type CampaignRollup, type CampaignRollupWave, campaignRollup } from "./campaign-rollup.ts";
 // Re-exported by name (not `export *`) so every importer of the live tail or the live-update
 // event helpers through this module or `status.ts`'s `export *` compiles unchanged now they live
 // in `dashboard-live-tail.ts`.

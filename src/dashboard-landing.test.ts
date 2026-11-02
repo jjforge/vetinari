@@ -15,6 +15,7 @@ import { festiveWaveName } from "./festive-names.ts";
 import type { ProjectPointer } from "./registry.ts";
 import { slotsDir } from "./lease.ts";
 import { withEnv } from "./test-support.ts";
+import { formatStatusLine } from "./statusline.ts";
 
 const writeJsonl = (path: string, events: unknown[]) => writeFileSync(path, events.map((e) => JSON.stringify(e)).join("\n") + "\n");
 
@@ -159,12 +160,54 @@ test("buildLanding's card counts the live plan, not pruned chips", () => {
 
   const [card] = buildLanding([pointerFor("demo", dir)], new Date("2025-01-02T12:00:00.000Z")).projects;
 
-  // Two live waves remain (101 closed, 201 running); the pruned-out 301 wave and its
-  // chip do not inflate the count, the "queued" tally, or drag down percent merged.
-  assert.deepEqual(card.wave, { current: 2, total: 2 });
+  // Two live waves remain (101 closed, 201 running); the pruned-out 301 wave's chip does not
+  // inflate the "queued" tally or drag down percent merged. The wave is numbered over every
+  // display wave, the pruned one included, as the statusline numbers it (#687).
+  assert.deepEqual(card.wave, { current: 2, total: 3 });
   assert.deepEqual(card.tally, { running: 1, parked: 0, queued: 0 });
   assert.equal(card.percentMerged, 50);
   assert.equal(card.runState, "running");
+});
+
+test("after a prune empties wave 1, the card numbers the wave in flight as the statusline does (#687)", () => {
+  const dir = join(tmpdir(), `vetinari-landing-pruned-first-${Date.now()}`, "demo");
+  seedState(dir, [
+    event("campaign-start", { ts: "2026-11-02T08:00:00.000Z", waves: [["101"], ["201"], ["301"]], slots: 1 }),
+    event("prune", { ts: "2026-11-02T08:01:00.000Z", target: "101", removed: ["101"], dropped: [] }),
+    event("wave-start", { ts: "2026-11-02T08:02:00.000Z", index: 0, tasks: ["201"] }),
+    event("spawn", { ts: "2026-11-02T08:03:00.000Z", taskId: "201" }),
+  ]);
+  const [card] = buildLanding([pointerFor("demo", dir)], new Date("2026-11-02T12:00:00.000Z")).projects;
+  assert.deepEqual(card.wave, { current: 2, total: 3 });
+  assert.match(formatStatusLine(buildStatus(statusConfigFromPointer(pointerFor("demo", dir)))), /wave 2\/3/);
+});
+
+test("with no wave in flight, the card names the next wave to run over every display wave (#687)", () => {
+  const dir = join(tmpdir(), `vetinari-landing-pruned-parked-${Date.now()}`, "demo");
+  seedState(dir, [
+    event("campaign-start", { ts: "2026-11-02T08:00:00.000Z", waves: [["101"], ["201"], ["301"]], slots: 1 }),
+    event("prune", { ts: "2026-11-02T08:01:00.000Z", target: "101", removed: ["101"], dropped: [] }),
+    event("wave-start", { ts: "2026-11-02T08:02:00.000Z", index: 0, tasks: ["201"] }),
+    event("spawn", { ts: "2026-11-02T08:03:00.000Z", taskId: "201" }),
+    event("green", { ts: "2026-11-02T08:04:00.000Z", taskId: "201", branch: "agent/201", commits: [] }),
+    event("merged", { ts: "2026-11-02T08:05:00.000Z", taskId: "201" }),
+    event("wave-done", { ts: "2026-11-02T08:06:00.000Z", index: 0, merged: ["201"] }),
+    event("wave-start", { ts: "2026-11-02T08:07:00.000Z", index: 1, tasks: ["301"] }),
+    event("spawn", { ts: "2026-11-02T08:08:00.000Z", taskId: "301" }),
+    event("parked", { ts: "2026-11-02T08:09:00.000Z", taskId: "301", reason: "question", detail: "Which?" }),
+  ]);
+  const [card] = buildLanding([pointerFor("demo", dir)], new Date("2026-11-02T12:00:00.000Z")).projects;
+  assert.deepEqual(card.wave, { current: 3, total: 3 });
+});
+
+test("a fully pruned plan's card has no wave to name, out of every display wave (#687)", () => {
+  const dir = join(tmpdir(), `vetinari-landing-all-pruned-${Date.now()}`, "demo");
+  seedState(dir, [
+    event("campaign-start", { ts: "2026-11-02T08:00:00.000Z", waves: [["101"], ["201"]], slots: 1 }),
+    event("prune", { ts: "2026-11-02T08:01:00.000Z", target: "101", removed: ["101", "201"], dropped: [] }),
+  ]);
+  const [card] = buildLanding([pointerFor("demo", dir)], new Date("2026-11-02T12:00:00.000Z")).projects;
+  assert.deepEqual(card.wave, { current: 0, total: 2 });
 });
 
 test("buildLanding counts grafted issues as queued but still excludes pruned (#200)", () => {

@@ -1,20 +1,17 @@
 #!/usr/bin/env -S npx tsx
-import { createInterface } from "node:readline/promises";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { resolve } from "node:path";
 import {
   loadConfig,
   missingCredentials,
   missingCredentialsRefusal,
   refuseVetinariSecretsInEnv,
-  repoForProject,
   resolveAgentSelection,
   resolveProjectRoot,
   type ResolvedConfig,
 } from "./config.ts";
 import { dispatch, parseArgs, type AgentOverride } from "./cli-dispatch.ts";
-import { defaultHostDeps, dispatchHost, isHostCommand } from "./cli-host.ts";
+import { ask, defaultHostDeps, dispatchHost, isHostCommand } from "./cli-host.ts";
 import { decodeChildStart, isCampaignChildRun, readAgentOverride, stampAgentOverride } from "./child-run.ts";
 import { hostLogger } from "./log.ts";
 import { runLoop } from "./loop.ts";
@@ -22,14 +19,12 @@ import { readMountParentOwners } from "./sandbox.ts";
 import { baseline, build, campaign, readImageFreshness, requireTelegram, tgTest } from "./modes.ts";
 import { runTgConnect } from "./tg-connect.ts";
 import { tgSend } from "./telegram.ts";
-import { gh } from "./github.ts";
 import { findMergeCommit } from "./merge.ts";
 import { runPrune } from "./prune.ts";
 import { expandSelection, makeAskUnderspecified, runCampaignPlan, runFilesetCheck } from "./plan.ts";
 import { runGraft } from "./graft.ts";
 import { runReplan } from "./replan.ts";
 import { Refusal, handleCliError, nativeWindowsRefusal } from "./refusal.ts";
-import { applyInit, computeInit, describeInit, LOCAL_DIR, offerGithubLabels, scanInit } from "./init.ts";
 import { archiveRun, shouldArchiveIdle, shouldArchiveLeftover, sweepOldLogs } from "./archive.ts";
 import { answerParked, enqueueOutbound, hasParked, listParked } from "./state.ts";
 import { readEventLog } from "./event-log.ts";
@@ -69,21 +64,6 @@ process.on("unhandledRejection", (err) => handleCliError(err, cliErrorIO));
 // `vetinari` refuse too. WSL2 reports `linux` and passes.
 const nativeWindows = nativeWindowsRefusal(process.platform);
 if (nativeWindows !== undefined) throw new Refusal(nativeWindows);
-
-/**
- * A one-shot readline prompt — the injected `ask` seam the bot-connection collector
- * (`tg-connect`, and `init`'s offer) reads its token/chat/replace answers through, so
- * that logic stays testable without a terminal. Opens and closes readline per question,
- * matching `askUnderspecified`'s shape.
- */
-async function ask(question: string): Promise<string> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    return await rl.question(question);
-  } finally {
-    rl.close();
-  }
-}
 
 // `--config <path>` is `import()`ed, so it is honoured only before the mode (#524): after
 // the mode it is just another token for the mode's own parsing, so text a dashboard route
@@ -148,58 +128,8 @@ if (mode === "statusline") {
   process.exit(0);
 }
 
-// init scaffolds a project's layout onto cwd — it must run BEFORE the strict
-// config load, since a greenfield project has no config yet (init is what lays
-// the config down).
-if (mode === "init") {
-  const dryRun = rest.includes("--dry-run");
-  const plan = computeInit(scanInit(process.cwd()));
-  console.log(describeInit(plan));
-  // The githubTracker() config relies on GitHub labels a fresh repo lacks: on a terminal,
-  // offer to create the missing ones; off one (or with --dry-run) just print the commands,
-  // making no gh call. Run after the scaffold is laid down; --dry-run lays nothing down.
-  const labelStep = () =>
-    offerGithubLabels(plan, repoForProject(process.cwd()), {
-      isTTY: Boolean(process.stdin.isTTY),
-      dryRun,
-      ask,
-      run: gh,
-      log: (m) => console.log(m),
-    });
-  if (dryRun) {
-    await labelStep();
-    console.log("\n(dry run — nothing was written)");
-    process.exit(0);
-  }
-  const result = applyInit(process.cwd(), plan);
-  const did: string[] = [];
-  if (result.created.length) did.push(`created ${result.created.length} file(s)`);
-  if (result.dirsCreated.length) did.push(`created ${result.dirsCreated.length} dir(s)`);
-  if (result.gitignoreUpdated) did.push("updated .gitignore");
-  if (did.length) console.log(`\nDone: ${did.join(", ")}.`);
-  await labelStep();
-
-  // On a terminal, offer to wire this project's Telegram bot connection right after the
-  // scaffold (only when the committed scaffold was actually laid down — a re-run on an
-  // existing config that filled in stray pieces, even a new tsconfig, skips it). Declining
-  // is not an error: the printed next step above still points at `tg-connect`. A
-  // non-interactive init never reaches this — it prompts and sends nothing, by design
-  // (ADR 0002; init requires no network today).
-  if (process.stdin.isTTY && !plan.refused) {
-    const answer = (await ask("\nWire this project's Telegram bot connection now? [y/N] ")).trim().toLowerCase();
-    if (answer === "y" || answer === "yes") {
-      await runTgConnect(
-        resolve(process.cwd(), LOCAL_DIR),
-        { noVerify: false, force: false },
-        { isTTY: true, ask, send: tgSend, log: (m) => console.log(m) },
-      );
-    }
-  }
-  process.exit(0);
-}
-
 // The host commands routed through `parseArgs` (changelog, registry, host, tidy, gateway,
-// status, help and a bare `vetinari`) run here, still before the config load, so they work
+// status, init, migrate, install, help and a bare `vetinari`) run here, still before the config load, so they work
 // outside a project; the process exits with the code the handler set once it resolves
 // (`host log --tail` and `status` never resolve — they serve until interrupted; the
 // gateway daemon resolves when it stops, a SIGTERM included, so that exit is clean). An unknown mode is a project command:

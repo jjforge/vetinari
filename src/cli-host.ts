@@ -9,11 +9,16 @@
  * `Refusal` that `handleCliError` (`src/refusal.ts`) turns into exit 4.
  */
 import { mkdirSync, watch } from "node:fs";
+import { createInterface } from "node:readline/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Command } from "./cli-dispatch.ts";
 import { applyCollect, describeFragmentNearMisses, formatMilestoneDate, FRAGMENT_DIR } from "./changelog.ts";
-import { loadConfig, resolveConfigPath, type ResolvedConfig } from "./config.ts";
+import { loadConfig, repoForProject, resolveConfigPath, type ResolvedConfig } from "./config.ts";
+import { gh } from "./github.ts";
+import { applyInit, computeInit, describeInit, LOCAL_DIR, offerGithubLabels, scanInit } from "./init.ts";
+import { tgSend } from "./telegram.ts";
+import { runTgConnect } from "./tg-connect.ts";
 import { renderUsage } from "./help.ts";
 import { hostLogTarget, readHostLog, readHostLogLines, renderHostEvent } from "./log.ts";
 import { applyTidy, computeTidy, describeRegistryDedup, describeTidy, scanTidy, tidyIsEmpty, type TidyTarget } from "./merge.ts";
@@ -118,6 +123,32 @@ export interface HostDeps {
   resolvedWrapper: () => string;
   readExistingWrapper: typeof readExistingWrapper;
   applyPathInstall: typeof applyPathInstall;
+  /** Whether stdin is a terminal — gates `init`'s label prompt and its Telegram offer. */
+  isTTY: boolean;
+  /** A one-shot terminal prompt (`ask`). */
+  ask: (question: string) => Promise<string>;
+  scanInit: typeof scanInit;
+  applyInit: typeof applyInit;
+  repoForProject: typeof repoForProject;
+  offerGithubLabels: typeof offerGithubLabels;
+  gh: typeof gh;
+  runTgConnect: typeof runTgConnect;
+  tgSend: typeof tgSend;
+}
+
+/**
+ * A one-shot readline prompt — the injected `ask` seam the bot-connection collector
+ * (`tg-connect`, and `init`'s offer) reads its token/chat/replace answers through, so
+ * that logic stays testable without a terminal. Opens and closes readline per question,
+ * matching `askUnderspecified`'s shape.
+ */
+export async function ask(question: string): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return await rl.question(question);
+  } finally {
+    rl.close();
+  }
 }
 
 /** The real effects `src/cli.mts` runs a host command with. */
@@ -168,6 +199,15 @@ export function defaultHostDeps(): HostDeps {
     resolvedWrapper: () => resolvedWrapper(),
     readExistingWrapper,
     applyPathInstall,
+    isTTY: Boolean(process.stdin.isTTY),
+    ask,
+    scanInit,
+    applyInit,
+    repoForProject,
+    offerGithubLabels,
+    gh,
+    runTgConnect,
+    tgSend,
   };
 }
 
@@ -186,6 +226,8 @@ export async function dispatchHost(cmd: HostCommand, deps: HostDeps): Promise<vo
       return gatewayCommand(cmd, deps);
     case "status":
       return statusCommand(cmd, deps);
+    case "init":
+      return init(cmd, deps);
     case "migrate":
       return migrate(cmd, deps);
     case "install":
@@ -446,6 +488,56 @@ async function statusCommand(cmd: Extract<Command, { kind: "status" }>, deps: Ho
   // serveAllStatus resolves once it is listening; the server must then stay up, so park
   // here instead of returning (the CLI exits once this resolves, killing the server).
   await deps.waitForever();
+}
+
+/**
+ * `init` scaffolds a project's layout onto cwd. It runs before the config load, since a
+ * greenfield project has no config yet (init is what lays the config down).
+ */
+async function init(cmd: Extract<Command, { kind: "init" }>, deps: HostDeps): Promise<void> {
+  const dir = deps.cwd();
+  const plan = computeInit(deps.scanInit(dir));
+  deps.log(describeInit(plan));
+  // The githubTracker() config relies on GitHub labels a fresh repo lacks: on a terminal,
+  // offer to create the missing ones; off one (or with --dry-run) just print the commands,
+  // making no gh call. Run after the scaffold is laid down; --dry-run lays nothing down.
+  const labelStep = () =>
+    deps.offerGithubLabels(plan, deps.repoForProject(dir), {
+      isTTY: deps.isTTY,
+      dryRun: cmd.dryRun,
+      ask: deps.ask,
+      run: deps.gh,
+      log: deps.log,
+    });
+  if (cmd.dryRun) {
+    await labelStep();
+    deps.log("\n(dry run — nothing was written)");
+    return;
+  }
+  const result = deps.applyInit(dir, plan);
+  const did: string[] = [];
+  if (result.created.length) did.push(`created ${result.created.length} file(s)`);
+  if (result.dirsCreated.length) did.push(`created ${result.dirsCreated.length} dir(s)`);
+  if (result.gitignoreUpdated) did.push("updated .gitignore");
+  if (did.length) deps.log(`\nDone: ${did.join(", ")}.`);
+  await labelStep();
+
+  // On a terminal, offer to wire this project's Telegram bot connection right after the
+  // scaffold (only when the committed scaffold was actually laid down — a re-run on an
+  // existing config that filled in stray pieces, even a new tsconfig, skips it). Declining
+  // is not an error: the printed next step above still points at `tg-connect`. A
+  // non-interactive init never reaches this — it prompts and sends nothing, by design
+  // (ADR 0002; init requires no network today).
+  if (deps.isTTY && !plan.refused) {
+    const answer = (await deps.ask("\nWire this project's Telegram bot connection now? [y/N] ")).trim().toLowerCase();
+    if (answer === "y" || answer === "yes") {
+      await deps.runTgConnect(
+        resolve(dir, LOCAL_DIR),
+        { noVerify: false, force: false },
+        { isTTY: true, ask: deps.ask, send: deps.tgSend, log: deps.log },
+      );
+    }
+  }
 }
 
 /**

@@ -116,8 +116,9 @@ export interface AnsweredEvent extends BaseEvent {
   source: AnswerSource;
 }
 
-/** `failed` — a task the agent could not make green (its child `run` exited non-zero): a terminal
- * failure that holds its wave (design §2.1, §5 step 5) (modes.ts). */
+/** `failed` — a task that failed: its child `run` exited non-zero, or its green could not be
+ * merged. A terminal failure that holds its wave (design §2.1, §5 step 5) (modes.ts); the event
+ * carries no cause — the campaign fold works that out later. */
 export interface FailedEvent extends BaseEvent {
   event: "failed";
   taskId: string;
@@ -155,7 +156,7 @@ export interface CampaignParkedEvent extends BaseEvent {
 }
 
 /** `campaign-failed` — the campaign stopped as failed (design §2.1, the second stop marker):
- * the wave index a member could not be made green in, and the detail. The per-task failures are
+ * the wave index a member failed in (a run or merge failure), and the detail. The per-task failures are
  * carried by their own `failed` events (modes.ts). */
 export interface CampaignFailedEvent extends BaseEvent {
   event: "campaign-failed";

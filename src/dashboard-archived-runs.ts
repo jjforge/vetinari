@@ -168,7 +168,7 @@ export function archivedRunMerges(file: string, logger: Logger = hostLogger()): 
  * Fold one run's event log into a one-line summary for the archived-runs list:
  * its mode (a `campaign` frame vs a bare `queue` run), how many issues it spanned,
  * and whether it finished clean or failed. Failure is derived from an issue reaching
- * `failure` (the agent could not make it green, ADR 0019) — the same `reduceCampaign`
+ * `failure` (a run or merge failure, ADR 0019) — the same `reduceCampaign`
  * plan the dashboard renders, so the summary can never disagree with the run's
  * reconstructed wave/issue view (ADR 0005).
  */

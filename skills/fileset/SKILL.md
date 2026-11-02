@@ -105,8 +105,9 @@ changes its `--help` text, lists `src/help.ts` (the `MODES` table drives `--help
 `docs/reference.md` too whenever it touches `MODES` (the reference's modes block is
 generated from it and a test pins the two together; a help-footer-only change leaves the
 reference alone). Add `src/cli-dispatch.ts` for a post-config command (parsed by
-`parseArgs`, run by `dispatch`), or `src/cli.mts` for a host-level command handled inline
-in the entry point, or when the change hands a new dependency to `dispatch`.
+`parseArgs`, run by `dispatch`); `src/cli-dispatch.ts` and `src/cli-host.ts` for a
+host-level command (parsed by `parseArgs`, run by `dispatchHost`); and `src/cli.mts` only
+when the change hands a new dependency to `dispatch` or `dispatchHost`.
 
 A ticket that only edits existing files carries just a `Touches:` line; one that only
 adds a new module carries just a `Creates:` line; one that does both carries both. How

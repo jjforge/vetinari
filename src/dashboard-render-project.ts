@@ -614,7 +614,7 @@ ${HOST_LOG_STYLES}
   /* A parked wave — a held member (a question, a conflict, or a red merged base) — carries
      the attention amber top edge, the same amber an issue parked reads (§2, ADR 0019). */
   .wave.parked { border-top-color: var(--color-yellow); }
-  /* A failed wave — a member the agent could not make green — reads the failure red (§2). */
+  /* A failed wave — a member that failed (a run or merge failure) — reads the failure red (§2). */
   .wave.failed { border-top-color: var(--color-failure); }
   /* A pruned wave — every member pruned, out of the plan — reads greyed: the dim neutral edge, muted. */
   .wave.pruned { border-top-color: var(--color-dim); opacity: .65; }

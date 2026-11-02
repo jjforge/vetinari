@@ -58,7 +58,7 @@ export { waveParkReason } from "./wave-end.ts";
  * A campaign's terminal verdict (design §5 step 6, §15): `done` only when the last wave
  * closed and `campaign-done` was logged, `parked` when a wave boundary paused it
  * (`campaign-parked` — a red base, an unresolved issue park, or a stranded conflict), and
- * `failed` when a member the agent could not make green stopped it (`campaign-failed`,
+ * `failed` when a failed member — a run or merge failure — stopped it (`campaign-failed`,
  * failure outranks a park — ADR 0019). cli-dispatch maps these to the exit codes 0 / 2 / 1;
  * modes.ts carries no exit-code logic of its own.
  */
@@ -743,7 +743,9 @@ const defaultCampaignDeps: CampaignDeps = {
  * `campaign-start`, no re-resolved titles), resumes at the first wave that did not close
  * (`resumeIndex`), and reconciles that wave before running it (design §7, each member's
  * `admissionOf`) — landing a green-but-unmerged member without a rerun, re-running
- * an answered park (its record gone), re-parking one whose record remains, and stopping as
+ * an answered park (consuming the answer in its record) and one whose record is gone (a
+ * crash: resuming its recorded session where it can, otherwise running fresh), re-parking one
+ * whose record is still unanswered (a `question`, `stalled` or `conflict` park), and stopping as
  * failed again on a failed member unless `opts.override` re-runs it. Every later wave runs
  * fresh. The supplied `waves`/`name` are ignored under resume; the plan comes from the
  * log. A resume with nothing left to run reports so and returns `done`.

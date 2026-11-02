@@ -172,7 +172,7 @@ function selectAgent(cfg: ResolvedConfig, override: AgentOverride): void {
 // answer/parked/stop/clear/tg-test) is parsed into a discriminated Command and routed through
 // injected deps (src/cli-dispatch.ts) — the pure seam that makes command routing testable
 // without spawning the process (#243). The host-level modes above run BEFORE the strict
-// config load, through `dispatchHost` or still inline. Console/exit/spawn effects are wired in as deps here.
+// config load, through `dispatchHost`. Console/exit/spawn effects are wired in as deps here.
 await dispatch(cmd, {
   cfg,
   host: hostBudget,

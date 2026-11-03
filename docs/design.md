@@ -114,6 +114,8 @@ unstarted ──spawn──► running ──green+merged──► completed
 
 Membership is an orthogonal axis — `member | grafted | pruned` — so a chip shows its lifecycle as the dot and its membership as a badge, with no precedence between them.
 
+The fold keeps one record per issue while it runs and hands its readers the per-issue facts as maps derived from those records (ADR 0028). The campaign read is the one reader that assembles a whole issue: it builds each issue's lifecycle from those maps. The campaign queue re-admits an answered park by its parked record, the thing the re-admitted run consumes, not by its lifecycle.
+
 **Phase** is a sub-axis of `running`, never a sixth state, so the five words and the `failed > parked > running > completed` roll-up are untouched. One word ("running") otherwise collapses every distinct thing a running issue can be doing, so an operator cannot tell an agent mid-gate from a green waiting for its wave to integrate. The phase — `starting` (`spawn`), `coding` (`sandbox`/`turn`), `testing · <cmd>` (the `gate` command running now, advancing with each `gate-result`), `filing findings` (the post-green harvest), `waiting to merge` (a pending green), `answered` (an `answered` event: an answer delivered to a park, awaiting the live campaign's re-admit — shown only while the project holds a live campaign lease; with none the issue stays `parked`) — is derived at render from the issue's latest event (§2.1 forbids storing presentation state), shown on the issue row and sheet **in place of** the word `running` (never beside it). The other four states keep their word and carry no phase. It is issue-only: a wave has no single phase, so it is never rolled up, and an archived run renders none.
 
 ### 2.3 Park reasons — one enum

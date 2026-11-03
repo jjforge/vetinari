@@ -392,6 +392,13 @@ to Telegram itself. The [[gateway]] drains the outbox and routes each record per
 the notify map.
 _Avoid_: message queue, mailbox.
 
+**Answer source**:
+The channel an [[answer]] came in through: **cli** (`vetinari answer` typed by
+hand), **ui** (the dashboard), or **telegram** (a reply the [[gateway]] routed
+back). It is recorded in the log with the answer; it never changes what the
+answer does.
+_Avoid_: answer channel, reply origin.
+
 ### Runs
 
 **Run**:

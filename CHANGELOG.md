@@ -24,6 +24,7 @@ Within a milestone each bold section label appears at most once.
 
 **Bug fixes:**
 - [ops] A `hostSandbox()` run no longer adds its worktree to `safe.directory` in the operator's global git config before the setup steps. Parallel runs used to race on that config's lock and fail ("could not lock config file … File exists"), a read-only global config (home-manager) failed every run, and the file gained a line per run. The operator owns the worktree, so git needs no exception. Stale entries left by earlier runs can be removed with `git config --global --unset-all safe.directory '/.vetinari.local/worktrees/agent-'` (#761).
+- [user] The `/review-logs` digest's hotspot list now counts a file across host-sandbox tasks. It used to show each worktree's absolute path as a separate file, so every row read one task. A second hotspot list counts the files each task's campaign merge commit changed, which catches edits made through the shell. The digest also no longer stops after its first section in a project with no archived orchestrator log (#762).
 
 ### Collected changes — November 27, 2026
 

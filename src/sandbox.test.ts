@@ -239,6 +239,31 @@ test("with hostSandbox(), each run gets its own worktree and branch on the host,
   for (const row of sandboxRows) assert.equal(row.sandbox, "host");
 });
 
+test("a hostSandbox() run with setup steps never writes the operator's global git config (#761)", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vetinari-host-")));
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");
+  const globalConfig = join(root, "global-gitconfig");
+  writeFileSync(globalConfig, "");
+  // sandcastle adds the worktree to the global safe.directory before the setup steps: on the
+  // host that is the operator's own config, which parallel runs race on and which only grows.
+  const cfg = sandboxCfg({ sandbox: hostSandbox(), setup: ["true"], log: { log: () => {} } } as never);
+  const cwd = process.cwd();
+  const saved = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = globalConfig;
+  process.chdir(root);
+  try {
+    const sbx = await makeSandbox(cfg, "1");
+    await sbx.close();
+  } finally {
+    process.chdir(cwd);
+    if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = saved;
+  }
+  assert.equal(readFileSync(globalConfig, "utf8"), "");
+});
+
 test("sandboxMounts appends the host worktrees dir, read-only at its own host path, so an in-container prune sees live worktrees", () => {
   const m = { hostPath: "/cache/go", sandboxPath: "/home/agent/go/pkg/mod" };
   assert.deepEqual(sandboxMounts(sandboxCfg({ stateDir: ".vetinari.local", mounts: [m] }), "/r"), [

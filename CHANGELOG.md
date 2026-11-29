@@ -20,6 +20,11 @@ and each entry opens with a tag saying who it reaches:
 `**Breaking changes:**` sorts first in a milestone and names the contract it broke.
 Within a milestone each bold section label appears at most once.
 
+### Collected changes — November 28, 2026
+
+**Bug fixes:**
+- [ops] A `hostSandbox()` run no longer adds its worktree to `safe.directory` in the operator's global git config before the setup steps. Parallel runs used to race on that config's lock and fail ("could not lock config file … File exists"), a read-only global config (home-manager) failed every run, and the file gained a line per run. The operator owns the worktree, so git needs no exception. Stale entries left by earlier runs can be removed with `git config --global --unset-all safe.directory '/.vetinari.local/worktrees/agent-'` (#761).
+
 ### Collected changes — November 27, 2026
 
 **Improvements:**

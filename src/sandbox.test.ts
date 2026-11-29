@@ -264,6 +264,36 @@ test("a hostSandbox() run with setup steps never writes the operator's global gi
   assert.equal(readFileSync(globalConfig, "utf8"), "");
 });
 
+test("a hostSandbox() session skips sandcastle's global safe.directory and identity writes, and runs every other command (#761)", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vetinari-host-")));
+  const globalConfig = join(root, "global-gitconfig");
+  writeFileSync(globalConfig, "");
+  const saved = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = globalConfig;
+  try {
+    // A run's own setup copies the host repo's identity into the global config too, which on the
+    // host races the same lock and can overwrite the operator's identity with a repo-local one.
+    const provider = hostSandbox()(sandboxCfg(), { mounts: [] }) as unknown as {
+      create: (o: {
+        worktreePath: string;
+        env: Record<string, string>;
+      }) => Promise<{ exec: (c: string) => Promise<{ stdout: string; exitCode: number }> }>;
+    };
+    const handle = await provider.create({ worktreePath: root, env: {} });
+    for (const command of [
+      `git config --global --add safe.directory "${root}"`,
+      'git config --global user.name "Repo \\"Local\\" Name"',
+      'git config --global user.email "repo@example.com"',
+    ])
+      assert.equal((await handle.exec(command)).exitCode, 0, command);
+    assert.equal(readFileSync(globalConfig, "utf8"), "");
+    assert.equal((await handle.exec("printf ok")).stdout, "ok");
+  } finally {
+    if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = saved;
+  }
+});
+
 test("sandboxMounts appends the host worktrees dir, read-only at its own host path, so an in-container prune sees live worktrees", () => {
   const m = { hostPath: "/cache/go", sandboxPath: "/home/agent/go/pkg/mod" };
   assert.deepEqual(sandboxMounts(sandboxCfg({ stateDir: ".vetinari.local", mounts: [m] }), "/r"), [

@@ -6,3 +6,6 @@ node_modules/
 # Local-only documents, never published (this repo is public)
 /Sandcastle Rust Clean-Room Spec.md
 /docs/reviews/
+
+# Personal Claude Code settings
+.claude/settings.local.json

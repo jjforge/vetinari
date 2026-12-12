@@ -154,7 +154,7 @@ exec xcodebuild test -project MyApp.xcodeproj -scheme MyAppTests \
 
 Set the gate to `{ cmd: "scripts/test.sh" }`, and tell the agent in the project's `CLAUDE.md` to run the tests only through it. Each worktree is a separate checkout cut from the base, so commit the script and that line to the base branch before a campaign. The script uses a name like `myapp-agent-42` for one issue's simulator and `myapp-baseline` for `baseline`'s.
 
-**How many.** The limit is CPU cores, not memory. On an M6 Mac mini (2 performance cores, 24 GB) two at once gave 1.5× the throughput of one, and three were slower per run and failed timing-sensitive tests under load. Measure yours by running the script in two or three worktrees at once.
+**How many.** The limit is CPU, not memory, and it degrades smoothly. On an idle M6 Mac mini (12 cores, 24 GB), with every run on a warm simulator, two, three and four runs at once gave about 1.7×, 2.2× and 2.7× the throughput of one, all green, with memory never below a third free. When builds dominate the gain flattens past three (1.5×, 1.7×, 1.9×), so three is a sound choice on such a machine. What turns runs red is extra load, not the runs themselves: idle booted simulators from other worktrees, or another campaign, slow the timing-sensitive tests until they fail. So keep other simulators shut down. Measure yours on an idle machine by running the script in one, two, three and four warmed worktrees at once, and watch CPU idle (`iostat -c 2 -w 1`), not the load average: a single booting simulator pushes the load average into the hundreds while the CPU is still mostly idle.
 
 **Cleanup.** Simulators outlive their worktrees. Delete the ones whose worktree is gone, from the project's root:
 

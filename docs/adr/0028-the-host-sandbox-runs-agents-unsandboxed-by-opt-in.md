@@ -25,9 +25,10 @@ selects it with `sandbox: hostSandbox()` in `vetinari/config.mts`, and needs no 
   the host ceiling. Host agents share the host's simulators, DerivedData and caches, and
   parallel `xcodebuild test` runs collide on them, so one is the safe default. A project
   that gives each run its own simulator and DerivedData (the user guide's recipe) may
-  raise `parallel`. On an M6 Mac mini (2 performance cores, 24 GB) two runs at once
-  gave 1.5× the throughput of one, and three were slower per run than two and failed
-  timing-sensitive tests under load: the limit is cores, not memory. Other projects
+  raise `parallel`. On an idle M6 Mac mini (12 cores, 24 GB) two, three and four warm
+  runs at once gave about 1.7×, 2.2× and 2.7× the throughput of one, all green: the
+  limit is CPU, not memory, and it degrades smoothly. Runs went red only under extra
+  load, such as other worktrees' idle booted simulators. Other projects
   keep the slots it does not want. Two standalone `run`s started by hand are not held
   apart.
 - **GNU `timeout` is required.** Every gate runs under `timeout`, which macOS does not

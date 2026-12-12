@@ -216,21 +216,20 @@ test("parseArgs reads tidy's --apply and --all, each off by default", () => {
   assert.deepEqual(parseArgs(["tidy", "--all", "--apply"]), { kind: "tidy", apply: true, all: true });
 });
 
-test("parseArgs reads gateway's install [--dry-run] and service verbs, keeping the raw tokens", () => {
-  assert.deepEqual(parseArgs(["gateway", "install"]), { kind: "gateway", sub: "install", dryRun: false, args: ["install"] });
+test("parseArgs reads gateway's install [--dry-run] and service verbs", () => {
+  assert.deepEqual(parseArgs(["gateway", "install"]), { kind: "gateway", sub: "install", dryRun: false });
   assert.deepEqual(parseArgs(["gateway", "install", "--dry-run"]), {
     kind: "gateway",
     sub: "install",
     dryRun: true,
-    args: ["install", "--dry-run"],
   });
   for (const verb of ["start", "stop", "restart", "status"])
-    assert.deepEqual(parseArgs(["gateway", verb]), { kind: "gateway", sub: verb, dryRun: false, args: [verb] });
+    assert.deepEqual(parseArgs(["gateway", verb]), { kind: "gateway", sub: verb, dryRun: false });
 });
 
 test("parseArgs maps a bare gateway, or any other first token, to the daemon run", () => {
-  assert.deepEqual(parseArgs(["gateway"]), { kind: "gateway", sub: "daemon", dryRun: false, args: [] });
-  assert.deepEqual(parseArgs(["gateway", "serve", "x"]), { kind: "gateway", sub: "daemon", dryRun: false, args: ["serve", "x"] });
+  assert.deepEqual(parseArgs(["gateway"]), { kind: "gateway", sub: "daemon", dryRun: false });
+  assert.deepEqual(parseArgs(["gateway", "serve", "x"]), { kind: "gateway", sub: "daemon", dryRun: false });
 });
 
 test("parseArgs reads status's raw --port and --host, leaving an absent flag out for the handler's default", () => {

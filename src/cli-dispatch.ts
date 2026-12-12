@@ -148,9 +148,8 @@ export type Command =
   | { kind: "registry"; remove: boolean; name?: string }
   | { kind: "host"; log: boolean; limit?: string; follow: boolean; json: boolean }
   | { kind: "tidy"; apply: boolean; all: boolean }
-  // `args` keeps gateway's raw argv tail; any first token
-  // that is not `install` or a service verb (or none) is the foreground daemon run.
-  | { kind: "gateway"; sub: "install" | GatewayServiceVerb | "daemon"; dryRun: boolean; args: string[] }
+  // Any first token that is not `install` or a service verb (or none) is the foreground daemon run.
+  | { kind: "gateway"; sub: "install" | GatewayServiceVerb | "daemon"; dryRun: boolean }
   | { kind: "status"; port?: string; host?: string }
   | { kind: "init"; dryRun: boolean }
   | { kind: "migrate"; dryRun: boolean }
@@ -217,7 +216,6 @@ export function parseArgs(argv: string[]): Command {
         kind: "gateway",
         sub: rest[0] === "install" || isGatewayServiceVerb(rest[0] ?? "") ? (rest[0] as "install" | GatewayServiceVerb) : "daemon",
         dryRun: rest.includes("--dry-run"),
-        args: rest,
       };
     case "status":
       return { kind: "status", port: rawHostFlag(rest, "--port"), host: rawHostFlag(rest, "--host") };

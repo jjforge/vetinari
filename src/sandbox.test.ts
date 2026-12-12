@@ -9,15 +9,21 @@ import {
   agentFor,
   ensureMountSources,
   foreignWorktreeFor,
+  hostParallel,
+  hostSandbox,
+  makeSandbox,
   makeSandboxOptions,
   mountParentProblems,
   parseForeignWorktree,
   parseStatOwners,
   readMountParentOwners,
   sandboxMounts,
+  usesHostSandbox,
 } from "./sandbox.ts";
+import { hostSandbox as indexHostSandbox } from "./index.ts";
 import type { MountSpec, ResolvedConfig } from "./config.ts";
 import type { SandboxProvider } from "@ai-hero/sandcastle";
+import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { withEnv } from "./test-support.ts";
 
 // agentFor only reads `cfg.agent` and the VETINARI_AGENT env var — a bare object
@@ -174,6 +180,118 @@ test("a configured sandbox factory builds the provider, given the config and thi
     assert.deepEqual(calls[1][1], { mounts: sandboxMounts(cfg, process.cwd()) });
     assert.ok(!calls[1][1].mounts.some((m) => m.sandboxPath === "/home/agent/.copilot"));
   });
+});
+
+test("hostSandbox() builds sandcastle's noSandbox provider, and usesHostSandbox recognises it however it was written (#492)", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "vetinari-state-"));
+  assert.equal(makeSandboxOptions(sandboxCfg({ stateDir, sandbox: hostSandbox() }), "436").sandbox.name, "no-sandbox");
+  assert.equal(usesHostSandbox(sandboxCfg({ sandbox: hostSandbox() })), true);
+  assert.equal(usesHostSandbox(sandboxCfg({ sandbox: () => noSandbox() })), true);
+  assert.equal(usesHostSandbox(sandboxCfg()), false);
+  const fake = () => ({ name: "fake", env: {} }) as unknown as SandboxProvider;
+  assert.equal(usesHostSandbox(sandboxCfg({ sandbox: fake })), false);
+  assert.equal(indexHostSandbox, hostSandbox);
+});
+
+test("hostParallel reads hostSandbox({ parallel }), defaults a host sandbox to one, and is undefined off the host (#742)", () => {
+  assert.equal(hostParallel(sandboxCfg({ sandbox: hostSandbox({ parallel: 2 }) })), 2);
+  assert.equal(hostParallel(sandboxCfg({ sandbox: hostSandbox() })), 1);
+  assert.equal(hostParallel(sandboxCfg({ sandbox: () => noSandbox() })), 1);
+  assert.equal(hostParallel(sandboxCfg()), undefined);
+  assert.equal(hostParallel(sandboxCfg({ sandbox: () => ({ name: "fake", env: {} }) as unknown as SandboxProvider })), undefined);
+  for (const parallel of [0, -1, 1.5, Number.NaN]) assert.throws(() => hostSandbox({ parallel }), /parallel/);
+});
+
+test("with hostSandbox(), each run gets its own worktree and branch on the host, .env is injected, and the sandbox row says host (#492)", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vetinari-host-")));
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");
+  mkdirSync(join(root, ".vetinari.local"));
+  writeFileSync(join(root, ".vetinari.local", ".env"), "PROBE_KEY=probe-value\n");
+  const rows: [string, Record<string, unknown>][] = [];
+  const cfg = sandboxCfg({
+    sandbox: hostSandbox(),
+    log: { log: (kind: string, data: Record<string, unknown>) => rows.push([kind, data]) },
+  } as never);
+  const cwd = process.cwd();
+  process.chdir(root);
+  try {
+    const sandboxes = [await makeSandbox(cfg, "1"), await makeSandbox(cfg, "2")];
+    try {
+      const pwds: string[] = [];
+      for (const [i, sbx] of sandboxes.entries()) {
+        const pwd = (await sbx.exec("pwd")).stdout.trim();
+        assert.ok(pwd.startsWith(join(root, ".vetinari.local", "worktrees") + "/"), pwd);
+        pwds.push(pwd);
+        assert.equal((await sbx.exec("git rev-parse --abbrev-ref HEAD")).stdout.trim(), `agent/${i + 1}`);
+        assert.equal((await sbx.exec('printf %s "$PROBE_KEY"')).stdout, "probe-value");
+      }
+      assert.notEqual(pwds[0], pwds[1]);
+    } finally {
+      for (const sbx of sandboxes) await sbx.close();
+    }
+  } finally {
+    process.chdir(cwd);
+  }
+  const sandboxRows = rows.filter(([kind]) => kind === "sandbox").map(([, data]) => data);
+  assert.equal(sandboxRows.length, 2);
+  for (const row of sandboxRows) assert.equal(row.sandbox, "host");
+});
+
+test("a hostSandbox() run with setup steps never writes the operator's global git config (#761)", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vetinari-host-")));
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");
+  const globalConfig = join(root, "global-gitconfig");
+  writeFileSync(globalConfig, "");
+  // sandcastle adds the worktree to the global safe.directory before the setup steps: on the
+  // host that is the operator's own config, which parallel runs race on and which only grows.
+  const cfg = sandboxCfg({ sandbox: hostSandbox(), setup: ["true"], log: { log: () => {} } } as never);
+  const cwd = process.cwd();
+  const saved = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = globalConfig;
+  process.chdir(root);
+  try {
+    const sbx = await makeSandbox(cfg, "1");
+    await sbx.close();
+  } finally {
+    process.chdir(cwd);
+    if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = saved;
+  }
+  assert.equal(readFileSync(globalConfig, "utf8"), "");
+});
+
+test("a hostSandbox() session skips sandcastle's global safe.directory and identity writes, and runs every other command (#761)", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vetinari-host-")));
+  const globalConfig = join(root, "global-gitconfig");
+  writeFileSync(globalConfig, "");
+  const saved = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = globalConfig;
+  try {
+    // A run's own setup copies the host repo's identity into the global config too, which on the
+    // host races the same lock and can overwrite the operator's identity with a repo-local one.
+    const provider = hostSandbox()(sandboxCfg(), { mounts: [] }) as unknown as {
+      create: (o: {
+        worktreePath: string;
+        env: Record<string, string>;
+      }) => Promise<{ exec: (c: string) => Promise<{ stdout: string; exitCode: number }> }>;
+    };
+    const handle = await provider.create({ worktreePath: root, env: {} });
+    for (const command of [
+      `git config --global --add safe.directory "${root}"`,
+      'git config --global user.name "Repo \\"Local\\" Name"',
+      'git config --global user.email "repo@example.com"',
+    ])
+      assert.equal((await handle.exec(command)).exitCode, 0, command);
+    assert.equal(readFileSync(globalConfig, "utf8"), "");
+    assert.equal((await handle.exec("printf ok")).stdout, "ok");
+  } finally {
+    if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = saved;
+  }
 });
 
 test("sandboxMounts appends the host worktrees dir, read-only at its own host path, so an in-container prune sees live worktrees", () => {

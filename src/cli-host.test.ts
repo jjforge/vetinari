@@ -45,6 +45,10 @@ function makeHostDeps(overrides: Partial<HostDeps> = {}) {
     gateway: () => Promise.reject(new Error("no gateway daemon in this fake")),
     runGatewayService: () => Promise.reject(new Error("no systemctl in this fake")),
     defaultGatewayServiceIO: () => ({}) as ReturnType<HostDeps["defaultGatewayServiceIO"]>,
+    hostServiceManager: (platform) =>
+      ({ tool: platform === "darwin" ? "launchctl" : "systemctl" }) as ReturnType<HostDeps["hostServiceManager"]>,
+    launchAgentPath: () => "/agents/vetinari-gateway.plist",
+    resolvedGatewayLaunchAgent: () => "<plist>fake</plist>",
     systemdUnitPath: () => "/units/vetinari-gateway.service",
     resolvedGatewayUnit: () => "[Unit]\nDescription=fake",
     writeGatewayUnit: () => assert.fail("no unit write in this fake"),
@@ -588,22 +592,19 @@ test("a bare gateway, or any other first token, runs the daemon in the foregroun
   }
 });
 
-test("on macOS, gateway install and the service verbs reject with the systemd Refusal; the bare daemon still runs", async () => {
-  for (const args of [["install"], ["install", "--dry-run"], ["start"], ["stop"], ["restart"], ["status"]]) {
-    const { deps, logged, exitCodes } = makeHostDeps({ platform: "darwin" });
-    await assert.rejects(
-      dispatchHost(gatewayCmd(...args), deps),
-      (err: unknown) =>
-        err instanceof Refusal &&
-        err.message.startsWith("vetinari gateway install/status/start/stop/restart need systemd, which macOS doesn't have."),
-      args.join(" "),
-    );
-    assert.deepEqual([logged, exitCodes], [[], []], args.join(" "));
-  }
-  let ran = 0;
-  const { deps } = makeHostDeps({ platform: "darwin", gateway: () => (ran++, Promise.resolve()) });
-  await dispatchHost(gatewayCmd(), deps);
-  assert.equal(ran, 1);
+test("on macOS, gateway install writes the launchd LaunchAgent and the service verbs run through launchctl", async () => {
+  const writes: [string, string][] = [];
+  const install = makeHostDeps({ platform: "darwin", writeGatewayUnit: (path, content) => void writes.push([path, content]) });
+  await dispatchHost(gatewayCmd("install"), install.deps);
+  assert.deepEqual(writes, [["/agents/vetinari-gateway.plist", "<plist>fake</plist>"]]);
+  assert.match(install.logged.join("\n"), /vetinari gateway stop && vetinari gateway start/);
+  const tools: string[] = [];
+  const verb = makeHostDeps({
+    platform: "darwin",
+    runGatewayService: (_verb, _io, manager) => (tools.push(manager!.tool), Promise.resolve(0)),
+  });
+  await dispatchHost(gatewayCmd("start"), verb.deps);
+  assert.deepEqual([tools, verb.exitCodes], [["launchctl"], [0]]);
 });
 
 // status: the one dashboard over the host registry, served until the process is killed.

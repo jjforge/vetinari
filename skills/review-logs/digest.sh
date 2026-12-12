@@ -9,7 +9,10 @@ since=${2:-0000}
 logs="$root/.vetinari.local/logs"
 [ -d "$logs" ] || { echo "no logs at $logs" >&2; exit 1; }
 
-orch() { cat "$logs"/archive/orchestrator-*.jsonl "$logs"/orchestrator.jsonl 2>/dev/null \
+# A project that never archived has no archive/: let a glob match nothing rather than fail
+# (each cat also reads /dev/null, so an empty match never leaves it reading stdin).
+shopt -s nullglob
+orch() { cat /dev/null "$logs"/archive/orchestrator-*.jsonl "$logs"/orchestrator*.jsonl \
   | jq -c --arg s "$since" 'select((.ts // "") >= $s)
       | select((.event // "") | test("^(outbound-|telegram-|status-|gateway-)") | not)' 2>/dev/null; }
 
@@ -38,9 +41,20 @@ done | sort -t$'\t' -k6,6nr
 echo; echo "## failing gate runs (cmd, exit, outFile)"
 orch | jq -r 'select(.event=="gate-result" and (.exitCode // 0) != 0) | [.ts, .cmd, .exitCode, (.outFile // "")] | @tsv'
 
-echo; echo "## hotspot files: tasks-that-touched  edits  path"
-cat "$logs"/activity-*.jsonl 2>/dev/null | jq -r --arg s "$since" '
+# A path is repo-relative once its checkout prefix is gone: the container's workspace, or on the
+# host sandbox the run's own worktree (<stateDir>/worktrees/agent-<id>/).
+echo; echo "## hotspot files read and edited (agent tool events): tasks-that-touched  edits  path"
+cat /dev/null "$logs"/activity-*.jsonl | jq -r --arg s "$since" '
   select(.event=="tool" and .path and (.ts // "") >= $s)
-  | [.taskId, (if (.name|test("Edit|Write")) then "e" else "r" end), (.path | sub("^/home/agent/workspace/";""))] | @tsv' 2>/dev/null \
+  | [.taskId, (if (.name|test("Edit|Write")) then "e" else "r" end),
+     (.path | sub("^/home/agent/workspace/";"") | sub("^.*/worktrees/agent-[^/]+/";""))] | @tsv' 2>/dev/null \
   | awk -F'\t' '{k=$3; if (!seen[k SUBSEP $1]++) tasks[k]++; if ($2=="e") edits[k]++}
       END {for (k in tasks) printf "%d\t%d\t%s\n", tasks[k], edits[k], k}' | sort -rn | head -25
+
+# Agents also edit through the shell, which no tool event records; a task's merge commit holds
+# every file it changed, however it was edited.
+echo; echo "## hotspot files changed (campaign merge commits): tasks  path"
+since_arg=(); [ "$since" = 0000 ] || since_arg=(--since="$since")
+git -C "$root" log "${since_arg[@]}" --format=%H --grep='^campaign: merge ' 2>/dev/null \
+  | while read -r c; do git -C "$root" diff --name-only "$c^1" "$c"; done \
+  | sort | uniq -c | sort -k1,1rn -k2,2 | awk '{printf "%d\t%s\n", $1, $2}' | head -25

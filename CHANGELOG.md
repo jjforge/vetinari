@@ -20,6 +20,26 @@ and each entry opens with a tag saying who it reaches:
 `**Breaking changes:**` sorts first in a milestone and names the contract it broke.
 Within a milestone each bold section label appears at most once.
 
+### Collected changes — November 28, 2026
+
+**Bug fixes:**
+- [ops] A `hostSandbox()` run no longer adds its worktree to `safe.directory` in the operator's global git config before the setup steps. Parallel runs used to race on that config's lock and fail ("could not lock config file … File exists"), a read-only global config (home-manager) failed every run, and the file gained a line per run. The operator owns the worktree, so git needs no exception. Stale entries left by earlier runs can be removed with `git config --global --unset-all safe.directory '/.vetinari.local/worktrees/agent-'` (#761).
+- [ops] A `hostSandbox()` run also no longer copies the host repo's `user.name` and `user.email` into the operator's global git config. That write raced on the same lock ("could not lock config file ~/.gitconfig"), and a repo-local identity could overwrite the operator's global one. On the host, git already finds the identity that step copied (#761).
+- [user] The `/review-logs` digest's hotspot list now counts a file across host-sandbox tasks. It used to show each worktree's absolute path as a separate file, so every row read one task. A second hotspot list counts the files each task's campaign merge commit changed, which catches edits made through the shell. The digest also no longer stops after its first section in a project with no archived orchestrator log (#762).
+
+### Collected changes — November 27, 2026
+
+**Improvements:**
+- [user] A new operator skill, `/score-repo`, scores a repo against the review rubric pinned in it, records the round in the rubric's score history, and files what it finds. vetinari's own rubric is `docs/review-rubric.md`, and its automated checks are `scripts/review.sh`. The script's exit code fails only on a regression against `scripts/review-baseline.txt` (#746).
+- [ops] `hostSandbox({ parallel: n })` lets a host-sandbox project's campaign run up to n issues at once (default one). The `⚠ unsandboxed` start line names the number, and the user guide gains a recipe for giving each run its own simulator and DerivedData, with a cleanup command and sizing guidance (ADR 0028) (#742).
+- [ops] On macOS, `vetinari gateway install` now writes a launchd LaunchAgent (`~/Library/LaunchAgents/vetinari-gateway.plist`) that starts the gateway at login and keeps it running, carrying the installing shell's PATH and gateway settings. `gateway status|start|stop|restart` drive it through `launchctl`, and it logs to `~/Library/Logs/vetinari-gateway.log`. These commands used to refuse on macOS (#744).
+
+### Collected changes — November 26, 2026
+
+**Improvements:**
+- [ops] `sandbox: hostSandbox()` runs a project's agent and gates directly on the host, unsandboxed, for toolchains only macOS has (Xcode, `xcrun`, the iOS simulator). Every start prints an `⚠ unsandboxed` line and refuses when GNU `timeout` is not on PATH, and its campaigns run one issue at a time (ADR 0028) (#492).
+- [api] `hostSandbox` is exported from `vetinari`, and a host-sandbox run's `sandbox` event row carries `sandbox: "host"` (#492).
+
 ### Collected changes — November 2, 2026
 
 **Breaking changes:**

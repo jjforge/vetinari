@@ -339,10 +339,40 @@ These wrap `systemctl --user … vetinari-gateway`; gateway detail goes to
 `journalctl --user -u vetinari-gateway`. Do not also run an inline `gateway &`,
 or the two consumers fight over the bot's updates.
 
-**On macOS** there is no systemd, so `gateway install` and the `status|start|stop|restart`
-verbs refuse (exit `4`) with a pointer instead of writing a unit nothing reads. Run
-`vetinari gateway` in a terminal (Telegram relay and dashboard), or `vetinari status` for
-the dashboard alone; either stops when that terminal closes.
+### On macOS: a launchd LaunchAgent
+
+macOS has no systemd, so on a Mac the same commands manage a **launchd LaunchAgent**
+instead:
+
+```bash
+# set anything the dashboard needs first, e.g. VETINARI_STATUS_ALLOWED_HOSTS
+vetinari gateway install    # --dry-run to print the plist and write nothing
+vetinari gateway start      # now; it also starts at every login
+```
+
+`gateway install` writes `~/Library/LaunchAgents/vetinari-gateway.plist`, running the
+same absolute `node` + tsx-loader + CLI command as the unit, with `RunAtLoad` (start at
+login) and `KeepAlive` (restart whenever it exits). Its output goes to
+`~/Library/Logs/vetinari-gateway.log`. `AbandonProcessGroup` plays the part of
+`KillMode=process`: stopping or restarting the agent leaves the campaigns, answers and
+prunes it launched running.
+
+Unlike the systemd unit, the plist **carries this shell's `PATH`**. launchd starts an
+agent with a bare system `PATH`, and the gateway shells campaigns and answers whose
+host-sandbox agents and gates need your tools (`claude`, `git`, `gh`, GNU `timeout`,
+`xcodebuild`). It also carries any of `VETINARI_STATUS_ALLOWED_HOSTS`,
+`VETINARI_GATEWAY_STATUS_HOST`, `VETINARI_GATEWAY_STATUS_PORT` and
+`MAX_CONCURRENT_CONTAINERS` set when you run it. These are pinned, so **re-run `gateway
+install`, then `gateway stop` and `gateway start`**, after a node or tsx upgrade or to
+change any of them. `gateway restart` is not enough here: it reruns the plist launchd
+loaded at `start`, so a rewritten file takes effect only once the agent is unloaded and
+loaded again.
+
+The verbs wrap `launchctl` in your GUI domain: `start` is `bootstrap`, `stop` is
+`bootout` (which unloads the agent until the next `gateway start` or login), `restart`
+is `kickstart -k`, and `status` is `launchctl print gui/<uid>/vetinari-gateway`. As on
+Linux, do not also run a `vetinari gateway` in a terminal: two gateways fight over the
+bot's updates.
 
 ### Verifying the round-trip
 
@@ -504,6 +534,8 @@ systemctl --user edit vetinari-gateway
 vetinari gateway restart
 ```
 
+On macOS the LaunchAgent pins the environment it was installed with. Export the variables in your shell, re-run `vetinari gateway install`, then `vetinari gateway stop && vetinari gateway start`.
+
 ### Behind a reverse proxy
 
 A reverse proxy that authenticates you is the other supported path. It must
@@ -645,7 +677,8 @@ or tsx upgrade.
 When an upgrade changes the unit vetinari writes (as when it gained
 `KillMode=process`), re-run `vetinari gateway install` and
 `systemctl --user daemon-reload` before `vetinari gateway restart`, or the running
-service keeps the old unit.
+service keeps the old unit. On macOS, re-run `vetinari gateway install` and then
+`vetinari gateway stop && vetinari gateway start`: `restart` keeps the old plist.
 
 If a campaign exists in any project, read
 [During a campaign, and rolling back](#during-a-campaign-and-rolling-back) first.

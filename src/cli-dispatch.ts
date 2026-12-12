@@ -47,7 +47,7 @@ import { formatBaseGateEstimate, makeReporter } from "./report.ts";
 import { pastBaseGates } from "./slow-gates.ts";
 import { Refusal } from "./refusal.ts";
 import { PARK_REASON_FACTS, campaignHold, campaignHoldLines, recoverySentence, type CampaignHoldInput } from "./park-reasons.ts";
-import { mountParentPaths, mountParentProblems, type readMountParentOwners } from "./sandbox.ts";
+import { hostParallel, mountParentPaths, mountParentProblems, type readMountParentOwners } from "./sandbox.ts";
 import type { credentialsExposureWarning } from "./registry.ts";
 import { launch, reactToLiveCampaign } from "./launch.ts";
 
@@ -148,7 +148,7 @@ export type Command =
   | { kind: "registry"; remove: boolean; name?: string }
   | { kind: "host"; log: boolean; limit?: string; follow: boolean; json: boolean }
   | { kind: "tidy"; apply: boolean; all: boolean }
-  // `args` keeps gateway's raw argv tail for `gatewayServiceUnsupported`; any first token
+  // `args` keeps gateway's raw argv tail; any first token
   // that is not `install` or a service verb (or none) is the foreground daemon run.
   | { kind: "gateway"; sub: "install" | GatewayServiceVerb | "daemon"; dryRun: boolean; args: string[] }
   | { kind: "status"; port?: string; host?: string }
@@ -491,6 +491,8 @@ export interface DispatchDeps {
   /** The one-line warning naming a group/world-readable `.env` or `host.env` under the given base
    *  locations — what `campaign`/`redrive`/`run`/`answer`/`baseline` start prints (#563). */
   credentialsExposureWarning: typeof credentialsExposureWarning;
+  /** Is GNU `timeout` on this host's PATH? Every gate runs under it; the host sandbox's start checks (#492). */
+  hostHasTimeout: () => boolean;
 }
 
 /**
@@ -498,9 +500,28 @@ export interface DispatchDeps {
  * exposed-credentials warnings, then the mount-parent refusal.
  */
 function checkBeforeLaunch(deps: DispatchDeps): void {
+  warnIfUnsandboxed(deps);
   warnIfImageStale(deps);
   warnIfCredentialsExposed(deps);
   refuseIfMountParentsUnwritable(deps);
+}
+
+/**
+ * Say (stderr) that a host-sandbox project runs its agent and gates with no container (ADR 0028), and
+ * refuse when the host lacks the GNU `timeout` every gate runs under — macOS ships none, and without
+ * it every gate exits 127.
+ */
+function warnIfUnsandboxed(deps: DispatchDeps): void {
+  const parallel = hostParallel(deps.cfg);
+  if (!parallel) return;
+  const atOnce = parallel === 1 ? "one issue at a time" : `up to ${parallel} issues at a time`;
+  deps.error(
+    `⚠ unsandboxed: the agent and gates run directly on this host, as your user, with your permissions and credentials, ${atOnce} (ADR 0028)`,
+  );
+  if (!deps.hostHasTimeout())
+    throw new Refusal(
+      "no `timeout` on PATH — every gate runs under GNU timeout, which macOS does not ship. Install GNU coreutils with `timeout` on PATH (nix: coreutils; Homebrew: `brew install coreutils` and add its gnubin dir to PATH)",
+    );
 }
 
 /**

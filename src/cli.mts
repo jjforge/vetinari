@@ -1,4 +1,5 @@
 #!/usr/bin/env -S npx tsx
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -15,7 +16,7 @@ import { ask, defaultHostDeps, dispatchHost, isHostCommand } from "./cli-host.ts
 import { decodeChildStart, isCampaignChildRun, readAgentOverride, stampAgentOverride } from "./child-run.ts";
 import { hostLogger } from "./log.ts";
 import { runLoop } from "./loop.ts";
-import { readMountParentOwners } from "./sandbox.ts";
+import { hostParallel, readMountParentOwners } from "./sandbox.ts";
 import { baseline, build, campaign, readImageFreshness, requireTelegram, tgTest } from "./modes.ts";
 import { runTgConnect } from "./tg-connect.ts";
 import { tgSend } from "./telegram.ts";
@@ -97,11 +98,12 @@ autoRegister(cfg, projectRoot, hostLog);
 // MAX_CONCURRENT_CONTAINERS (or the max-concurrent-containers file) when set, else
 // a machine-derived default. Every queue/campaign carries it and this project's
 // containerShare-derived weight into the cooperative filesystem lease; there is no
-// per-run cap.
+// per-run cap. A host-sandbox project runs `hostSandbox({ parallel })` issues at a time, default one (ADR 0028).
 const hostBudget: HostCeiling = {
   configDir: gatewayConfigDir(),
   ceiling: resolveHostCeiling(gatewayConfigDir()),
   weight: containerShareWeight(cfg.containerShare),
+  ...(hostParallel(cfg) ? { projectCap: hostParallel(cfg) } : {}),
 };
 
 // Move the live log aside to a timestamped archive and reset it, so the dashboard and
@@ -225,4 +227,5 @@ await dispatch(cmd, {
   readImageFreshness,
   readMountParentOwners,
   credentialsExposureWarning,
+  hostHasTimeout: () => spawnSync("sh", ["-c", "command -v timeout"], { stdio: "ignore" }).status === 0,
 });

@@ -26,11 +26,13 @@ import { Refusal } from "./refusal.ts";
 import { computeRegistryDedup, gatewayConfigDir, listProjects, removePointer } from "./registry.ts";
 import { listDockerBridgeSubnets } from "./docker-peers.ts";
 import { gateway } from "./gateway.ts";
-import { defaultGatewayServiceIO, gatewayServiceUnsupported, runGatewayService } from "./gateway-service.ts";
+import { defaultGatewayServiceIO, hostServiceManager, runGatewayService } from "./gateway-service.ts";
 import {
   applyLayoutMigration,
   computeLayoutMigration,
   describeMigration,
+  launchAgentPath,
+  resolvedGatewayLaunchAgent,
   resolvedGatewayUnit,
   scanLayout,
   systemdUnitPath,
@@ -125,6 +127,9 @@ export interface HostDeps {
   gateway: () => Promise<void>;
   runGatewayService: typeof runGatewayService;
   defaultGatewayServiceIO: typeof defaultGatewayServiceIO;
+  hostServiceManager: typeof hostServiceManager;
+  launchAgentPath: typeof launchAgentPath;
+  resolvedGatewayLaunchAgent: typeof resolvedGatewayLaunchAgent;
   systemdUnitPath: typeof systemdUnitPath;
   resolvedGatewayUnit: typeof resolvedGatewayUnit;
   writeGatewayUnit: typeof writeGatewayUnit;
@@ -213,6 +218,9 @@ export function defaultHostDeps(cfgPath?: string): HostDeps {
     gateway: () => gateway(),
     runGatewayService,
     defaultGatewayServiceIO,
+    hostServiceManager,
+    launchAgentPath,
+    resolvedGatewayLaunchAgent,
     systemdUnitPath,
     resolvedGatewayUnit,
     writeGatewayUnit,
@@ -466,10 +474,27 @@ async function tidy(cmd: Extract<Command, { kind: "tidy" }>, deps: HostDeps): Pr
  * so it runs before the strict cwd config load (which its own directory need not satisfy).
  */
 async function gatewayCommand(cmd: Extract<Command, { kind: "gateway" }>, deps: HostDeps): Promise<void> {
-  // macOS has no systemd: refuse install and the lifecycle verbs before resolving a
-  // unit path or spawning systemctl. Bare `gateway` (the foreground daemon) still runs.
-  const unsupported = gatewayServiceUnsupported(deps.platform, cmd.args);
-  if (unsupported) throw new Refusal(unsupported);
+  // `gateway install` writes THIS host's resolved service — on macOS a launchd
+  // LaunchAgent plist, carrying this shell's PATH and gateway settings (launchd starts
+  // agents with a bare system PATH); elsewhere the systemd unit below.
+  if (cmd.sub === "install" && deps.platform === "darwin") {
+    const path = deps.launchAgentPath();
+    const content = deps.resolvedGatewayLaunchAgent();
+    deps.log(`vetinari gateway install → ${path}\n\n${content}`);
+    if (cmd.dryRun) {
+      deps.log("(dry run — nothing was written)");
+    } else {
+      deps.writeGatewayUnit(path, content);
+      deps.log(
+        `Wrote ${path}. It starts at every login; start it now with:\n` +
+          `  vetinari gateway start\n` +
+          `If it was already running, load the new file with \`vetinari gateway stop && vetinari gateway start\` —\n` +
+          `\`restart\` reruns the plist launchd already loaded. Re-run \`vetinari gateway install\` after a node or tsx\n` +
+          `upgrade, or to pick up a changed PATH or VETINARI_STATUS_ALLOWED_HOSTS — the agent pins the values this shell had.`,
+      );
+    }
+    return;
+  }
   // `gateway install` writes THIS host's resolved unit — a fully absolute node +
   // tsx-loader + cli invocation — to systemdUnitPath(). The unit can't be a static
   // committed file: the per-host absolute launch chain (and the crash-loop it fixes,
@@ -493,11 +518,12 @@ async function gatewayCommand(cmd: Extract<Command, { kind: "gateway" }>, deps: 
     return;
   }
   // Service lifecycle: `status|start|stop|restart` wrap `systemctl --user <verb>
-  // vetinari-gateway` (the user unit `gateway install` writes), propagating its exit
-  // code so scripts can rely on it. Any other first token — including none — runs the
+  // vetinari-gateway` (the user unit `gateway install` writes), or launchctl against the
+  // LaunchAgent on macOS, propagating its exit code so scripts can rely on it. Any other first token — including none — runs the
   // daemon in the FOREGROUND, which is what the systemd unit's ExecStart invokes.
   if (cmd.sub !== "daemon") {
-    deps.setExitCode(await deps.runGatewayService(cmd.sub, deps.defaultGatewayServiceIO()));
+    const manager = deps.hostServiceManager(deps.platform);
+    deps.setExitCode(await deps.runGatewayService(cmd.sub, deps.defaultGatewayServiceIO(manager), manager));
     return;
   }
   await deps.gateway();

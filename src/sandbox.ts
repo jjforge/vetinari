@@ -11,6 +11,7 @@ import type {
   PiOptions,
 } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
+import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
@@ -111,7 +112,12 @@ export async function makeSandbox(cfg: ResolvedConfig, taskId: string, { agentRu
       `${branch} is already checked out at ${foreign} — remove that worktree before running this issue (one run per issue).`,
     );
 
-  cfg.log.log("sandbox", { taskId, branch, mounts: sandboxMounts(cfg, process.cwd(), agentTaskId).map((m) => m.hostPath) });
+  cfg.log.log("sandbox", {
+    taskId,
+    branch,
+    mounts: sandboxMounts(cfg, process.cwd(), agentTaskId).map((m) => m.hostPath),
+    ...(usesHostSandbox(cfg) ? { sandbox: "host" } : {}),
+  });
 
   return sandcastle.createSandbox(makeSandboxOptions(cfg, taskId, agentTaskId));
 }
@@ -145,6 +151,48 @@ function sandboxProvider(cfg: ResolvedConfig, mounts: MountSpec[]): sandcastle.S
   if (!cfg.image) throw new Refusal(`no "image" configured — the Docker sandbox needs one (or set "sandbox")`);
   return docker({ imageName: cfg.image, mounts });
 }
+
+/**
+ * The host sandbox (ADR 0028): a `sandbox` factory for sandcastle's `noSandbox()`, so the agent and
+ * gates run directly on the host in the run's own worktree — for toolchains only macOS has (Xcode).
+ * Opt-in only: nothing selects it but `sandbox: hostSandbox()` in the config, never a fallback.
+ * `parallel` is how many of the project's issues a campaign runs at once (default one); above one,
+ * the project must give each run its own simulator and caches.
+ */
+export const hostSandbox = ({ parallel = 1 }: { parallel?: number } = {}): NonNullable<ResolvedConfig["sandbox"]> => {
+  if (!Number.isInteger(parallel) || parallel < 1) throw new Refusal(`hostSandbox: parallel must be a positive integer, got ${parallel}`);
+  return Object.assign(() => withoutGlobalGitWrites(noSandbox()), { hostParallel: parallel });
+};
+
+/**
+ * Before a run's setup steps, sandcastle adds the worktree to the global `safe.directory`, and copies
+ * the host repo's `user.name`/`user.email` into the global config — needed in a container, whose uid
+ * may not own the mounted repo and whose home has no identity. On the host that global config is the
+ * operator's own: parallel runs race on its lock, a read-only one fails every run, it gains a line per
+ * run, and a repo-local identity would overwrite the operator's. The operator owns the worktree, and
+ * git already resolves the identity those commands copy, so skip them.
+ */
+const withoutGlobalGitWrites = (provider: ReturnType<typeof noSandbox>): ReturnType<typeof noSandbox> => {
+  // The public type hides `create`, which sandcastle calls to start the run's session.
+  const { create } = provider as unknown as { create: (options: unknown) => Promise<sandcastle.NoSandboxHandle> };
+  return { ...provider, create: async (options: unknown) => wrapExec(await create(options)) } as ReturnType<typeof noSandbox>;
+};
+
+/** sandcastle's setup writes, exactly as it builds them: a double-quoted value with `"` escaped. */
+const GLOBAL_GIT_WRITE = /^git config --global (--add safe\.directory|user\.name|user\.email) "(?:[^"\\]|\\.)*"$/;
+
+const wrapExec = (handle: sandcastle.NoSandboxHandle): sandcastle.NoSandboxHandle => ({
+  ...handle,
+  exec: (command, opts) =>
+    GLOBAL_GIT_WRITE.test(command) ? Promise.resolve({ stdout: "", stderr: "", exitCode: 0 }) : handle.exec(command, opts),
+});
+
+/** Does this config run on the host? True for `hostSandbox()` and for a hand-written `() => noSandbox()`. */
+export const usesHostSandbox = (cfg: ResolvedConfig): boolean => cfg.sandbox?.(cfg, { mounts: [] }).name === "no-sandbox";
+
+/** How many issues a host-sandbox project runs at once — `hostSandbox({ parallel })`, else one; undefined off the host. */
+export const hostParallel = (cfg: ResolvedConfig): number | undefined =>
+  usesHostSandbox(cfg) ? ((cfg.sandbox as { hostParallel?: number }).hostParallel ?? 1) : undefined;
 
 /**
  * The bind mounts for this run's container: `cfg.mounts`, then the host worktrees dir
